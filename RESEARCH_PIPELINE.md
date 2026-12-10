@@ -31,6 +31,11 @@
 - [x] **3C. Fused DiT Ops & Single-Stream DiT Engine (`src/fused_ops.py`, `src/dit_engine.py`):** Triton-fused AdaLN-Zero / tanh-residual / SwiGLU + 3D RoPE + QK-Norm + block-causal FlashAttention-2 with Prefix KV Cache reuse + 8-step FlowMatch Euler sampler.
 - [x] **3D. Tiled RGBA VAE & Streaming Text Encoder (`src/vae_decoder.py`, `src/text_encoder.py`, `src/generate.py`):** Verified real `1024²` RGBA tiled VAE decode and streaming 36L `Qwen3-VL-8B` INT8 ConvRot encoder with persistent disk prompt cache.
 
-### Phase 4 — Algorithmic Acceleration, High-Parameter Stress & Pareto Frontier [IN PROGRESS]
-- [x] **4A. 5-Config Pareto Sweep (`src/phase4_pareto.py`):** `8step_taylorseer_skip2` won the Pareto frontier at **28.51 s** (`1.25×` speedup, **25.65 dB PSNR / 0.9294 SSIM**, `1,850 MiB` VRAM). Recorded in `docs/PHASE4_PARETO_REPORT.md`.
-- [/] **4B. High-Parameter Stress & 20-Run Soak (`src/phase4_high_params.py`, `src/phase4_pareto.py --soak 20`):** Running `1280²`, `1536×1024`, `1536²` (4 GB OOM ceiling), `2048²`, `12`/`16`-step Turbo, `CFG=2.5`, and 20-run stability soak test.
+### Phase 4 — Algorithmic Acceleration, High-Parameter Stress & Pareto Frontier [DONE]
+- [x] **4A. 5-Config Pareto Sweep (`src/phase4_pareto.py`):** `8step_taylorseer_skip2` won the Pareto frontier at **28.51 s** (`1.25×` speedup, **25.65 dB PSNR / 0.9294 SSIM**, `1,850 MiB` VRAM).
+- [x] **4B. High-Parameter Stress (`src/phase4_high_params.py`):** Verified `1280 × 1280` (`46.3 s`, `2,427 MiB` VRAM, 100% OCR, clean RGBA) and `1536 × 1024` (`44.0 s`, `2,368 MiB` VRAM); established 4 GB VRAM ceiling at `6,400` latent tokens (`1536²` fails fast in `1.69 s` after `arena_streamer.py` deadlock fix); benchmarked 12/16-step and `CFG=2.5`.
+- [x] **4C. 20-Run Stability Soak (`outputs/pareto/soak_test.json`):** 20/20 runs passed — **p50 `23.88 s`**, p95 `31.65 s`, **`1,784.2 MiB` VRAM (`+0.4 MiB` drift)**, **`0.0 MiB` swap**, `77.7 °C` max temp. Full report in `docs/PHASE4_PARETO_REPORT.md`.
+
+### Phase 5 — Installable Auto-Config Package & Local Web Demo [DONE]
+- [x] **Package & CLI (`pyproject.toml`, `src/auto_config.py`, `src/cli.py`, `README.md`):** Installable `qwen21` CLI with live hardware auto-detection, 6 Pareto-backed presets (`fast`, `turbo`, `quality`, `hd`, `wide`, `draft`), and OOM token guardrails (`tests/test_auto_config.py`).
+- [x] **Minimal Web Testing UI (`src/web_demo.py`, `qwen21 serve`):** FastAPI single-GPU-locked web demo with preset selector, sample prompts, RGBA checkerboard preview, live VRAM/latency telemetry, and PNG download (`tests/test_web_demo.py`).

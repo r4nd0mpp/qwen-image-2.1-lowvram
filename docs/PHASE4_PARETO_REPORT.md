@@ -69,4 +69,13 @@ Evaluated on `typo_book_cover` (typography/OCR) and `rgba_botanical_sticker` (na
 
 ## 4. Phase 4C — 20-Run Stability Soak Test (`outputs/pareto/soak_test.json`)
 
-- **Status:** In progress (`phase4_high_params_and_soak_v2`, currently passing runs 1–8+ at `1,784.2 MiB` peak VRAM, `0.0 MiB` drift, `2,562 MiB` RSS, **`0.0 MiB` swap**). Final p50/p95/p99 latency and thermal summary will be appended upon completion.
+Completed 20 consecutive `1024 × 1024` runs of the Pareto-optimal `8step_taylorseer_skip2` engine (`exit_code=0`):
+
+| Metric | Measured Result | Target |
+| :--- | :--- | :--- |
+| **Completed Runs** | **20 / 20** | 20 / 20 |
+| **Denoise Latency (p50 / p95 / p99)** | **23.875 s / 31.652 s / 33.102 s** | — |
+| **Peak VRAM (Run 1 → Run 20)** | **1,783.8 → 1,784.2 MiB** (`+0.4 MiB` drift) | `< 2,048 MiB`, ~0 drift |
+| **Process RSS (Run 1 → Run 20)** | **2,561.8 → 2,562.0 MiB** (`+0.2 MiB` drift) | Stable |
+| **Max Swap Delta** | **0.0 MiB** | **0.0 MiB** |
+| **GPU Thermal / Power / Clocks** | `70.0 – 77.7 °C` · `55.0 – 69.1 W` · `1,852 – 1,920 MHz` | Stable |
