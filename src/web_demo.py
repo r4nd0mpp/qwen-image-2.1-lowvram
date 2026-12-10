@@ -230,21 +230,24 @@ def api_generate(req: GenerateRequest):
     fname = f"{int(time.time())}_{uuid.uuid4().hex[:6]}.png"
     out_path = os.path.join(OUT_DIR, fname)
 
-    with _GPU_LOCK:
-        warm_dit = _get_warm_dit()
-        res = generate_image(
-            prompt=req.prompt,
-            output_path=out_path,
-            preset=req.preset,
-            width=req.width,
-            height=req.height,
-            seed=req.seed,
-            rgba=req.rgba,
-            guidance_scale=req.guidance_scale,
-            negative_prompt=req.negative_prompt,
-            base_dir=DEFAULT_ROOT,
-            warm_dit=warm_dit,
-        )
+    try:
+        with _GPU_LOCK:
+            warm_dit = _get_warm_dit()
+            res = generate_image(
+                prompt=req.prompt,
+                output_path=out_path,
+                preset=req.preset,
+                width=req.width,
+                height=req.height,
+                seed=req.seed,
+                rgba=req.rgba,
+                guidance_scale=req.guidance_scale,
+                negative_prompt=req.negative_prompt,
+                base_dir=DEFAULT_ROOT,
+                warm_dit=warm_dit,
+            )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}")
     res["image_url"] = f"/api/images/{fname}"
     return res
 

@@ -217,8 +217,15 @@ class ConvRotInt8Engine:
         M, K = x2d.shape
         N = w_i8.shape[0]
 
-        xq, xs = self.quantize_convrot_256(x2d)
-        c_i32 = torch._int_mm(xq, w_i8.t())
+        if M <= 16 or (M % 8 != 0):
+            M_pad = max(32, ((M + 15) // 16) * 16)
+            x_pad = torch.nn.functional.pad(x2d, (0, 0, 0, M_pad - M))
+            xq, xs_pad = self.quantize_convrot_256(x_pad)
+            c_i32 = torch._int_mm(xq, w_i8.t())[:M]
+            xs = xs_pad[:M]
+        else:
+            xq, xs = self.quantize_convrot_256(x2d)
+            c_i32 = torch._int_mm(xq, w_i8.t())
 
         ws = w_scale.reshape(-1)
         if out is None:

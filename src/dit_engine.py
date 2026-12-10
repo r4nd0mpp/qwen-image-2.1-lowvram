@@ -38,7 +38,14 @@ def _linear_from_quantized(
     """Run TN INT8 GEMM + fused BF16 dequant epilogue reusing pre-rotated/quantized (xq, xs)."""
     M = xq.shape[0]
     N = w_i8.shape[0]
-    c_i32 = torch._int_mm(xq, w_i8.t())
+    if M <= 16 or (M % 8 != 0):
+        M_pad = max(32, ((M + 15) // 16) * 16)
+        pad = M_pad - M
+        xq_p = torch.nn.functional.pad(xq, (0, 0, 0, pad))
+        xs_p = torch.nn.functional.pad(xs, (0, pad))
+        c_i32 = torch._int_mm(xq_p, w_i8.t())[:M]
+    else:
+        c_i32 = torch._int_mm(xq, w_i8.t())
     ws = w_scale.reshape(-1)
     y = torch.empty((M, N), device=xq.device, dtype=out_dtype) if out is None else out.view(M, N)
     BLOCK_M, BLOCK_N = 32, 128
@@ -286,7 +293,7 @@ class QwenImage21DiTEngine:
             # Token-chunked SwiGLU MLP when S_cur > 4096 (slashes peak int32/BF16 MLP activations 4-8x,
             # unlocking 1536x1536 and 2048x2048 natively on 4 GB VRAM with zero overhead at <=1024x1024).
             h_mod2_2d = h_mod2.view(S_cur, self.hidden_dim)
-            if S_cur <= 4096:
+            if S_cur <= 4608:
                 xq2, xs2 = self.convrot.quantize_convrot_256(h_mod2_2d)
                 g_out = _linear_from_quantized(
                     xq2, xs2, blk["img_mlp.gate_layer.weight"], blk["img_mlp.gate_layer.weight_scale"], self.dtype
