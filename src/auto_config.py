@@ -8,7 +8,7 @@ then selects a safe, zero-swap runtime configuration and resolution guardrails.
 from dataclasses import dataclass, asdict
 import os
 import shutil
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import torch
 
@@ -39,9 +39,18 @@ class PresetSpec:
 
 
 PRESETS: Dict[str, PresetSpec] = {
+    "quality": PresetSpec(
+        name="quality",
+        description="Full 8-step Turbo 1024x1024 reference (highest adherence, <1.93 GiB VRAM)",
+        width=1024,
+        height=1024,
+        sigmas=list(SAMPLE_SIGMAS_TURBO),
+        skip_steps=(),
+        est_vram_mb=1925,
+    ),
     "fast": PresetSpec(
         name="fast",
-        description="Pareto-optimal 1024x1024 (8-step TaylorSeer skip 2 -> 6 passes, ~28.5s, 0.929 SSIM)",
+        description="Pareto-optimal 1024x1024 (8-step TaylorSeer skip 2 -> 6 passes, 0.929 SSIM)",
         width=1024,
         height=1024,
         sigmas=list(SAMPLE_SIGMAS_TURBO),
@@ -50,25 +59,16 @@ PRESETS: Dict[str, PresetSpec] = {
     ),
     "turbo": PresetSpec(
         name="turbo",
-        description="Ultra-fast 1024x1024 (8-step TaylorSeer skip 3 -> 5 passes, ~25.0s, 100% OCR)",
+        description="Ultra-fast 1024x1024 (8-step TaylorSeer skip 3 -> 5 passes, 100% OCR)",
         width=1024,
         height=1024,
         sigmas=list(SAMPLE_SIGMAS_TURBO),
         skip_steps=(2, 4, 6),
         est_vram_mb=1850,
     ),
-    "quality": PresetSpec(
-        name="quality",
-        description="Full 8-step Turbo 1024x1024 reference (~35.5s, <1.93 GiB VRAM)",
-        width=1024,
-        height=1024,
-        sigmas=list(SAMPLE_SIGMAS_TURBO),
-        skip_steps=(),
-        est_vram_mb=1925,
-    ),
     "hd": PresetSpec(
         name="hd",
-        description="High-res 1280x1280 8-step Turbo (~46.3s, ~2.43 GiB VRAM, 4 GB ceiling)",
+        description="High-res 1280x1280 8-step Turbo (~2.43 GiB VRAM)",
         width=1280,
         height=1280,
         sigmas=list(SAMPLE_SIGMAS_TURBO),
@@ -77,12 +77,30 @@ PRESETS: Dict[str, PresetSpec] = {
     ),
     "wide": PresetSpec(
         name="wide",
-        description="3:2 Widescreen 1536x1024 8-step Turbo (~44.0s, ~2.37 GiB VRAM)",
+        description="3:2 Widescreen 1536x1024 8-step Turbo (~2.37 GiB VRAM)",
         width=1536,
         height=1024,
         sigmas=list(SAMPLE_SIGMAS_TURBO),
         skip_steps=(),
         est_vram_mb=2375,
+    ),
+    "uhd": PresetSpec(
+        name="uhd",
+        description="1536x1536 8-step Turbo via Token-Chunked MLP (~1.86 GiB VRAM)",
+        width=1536,
+        height=1536,
+        sigmas=list(SAMPLE_SIGMAS_TURBO),
+        skip_steps=(),
+        est_vram_mb=1870,
+    ),
+    "4mp": PresetSpec(
+        name="4mp",
+        description="2048x2048 8-step Turbo via Token-Chunked MLP (~2.74 GiB VRAM)",
+        width=2048,
+        height=2048,
+        sigmas=list(SAMPLE_SIGMAS_TURBO),
+        skip_steps=(),
+        est_vram_mb=2740,
     ),
     "draft": PresetSpec(
         name="draft",
@@ -104,6 +122,7 @@ class RuntimeConfig:
     width: int
     height: int
     host_ring_slots: int
+    ram_cache_blocks: int
     vae_tile_sample: int
     vae_stride_sample: int
     max_safe_tokens: int
@@ -170,23 +189,25 @@ def auto_config(
     hw = detect_hardware(base_dir)
     spec = PRESETS[preset]
 
-    # Select streaming tier based on VRAM & available RAM
+    # Hybrid RAM+NVMe cache budget: keep >=3.8 GiB free for OS + Python + TE/VAE
+    budget_gb = max(0.0, hw.ram_available_gb - 3.8)
+    ram_cache_blocks = min(32, int(budget_gb / 0.21))  # 208.17 MiB per DiT block
+
     if hw.vram_total_mb >= 12000:
         tier = "resident_vram"
         host_ring_slots = 4
         vae_tile, vae_stride = 1024, 768
         max_safe_tokens = 16384
     elif hw.vram_total_mb >= 6000:
-        tier = "2tier_ram" if hw.ram_available_gb >= 12.0 else "3tier_nvme_odirect"
-        host_ring_slots = 6 if hw.ram_available_gb >= 12.0 else 4
+        tier = "2tier_ram" if ram_cache_blocks >= 32 else ("hybrid_ram_nvme" if ram_cache_blocks > 0 else "3tier_nvme_odirect")
+        host_ring_slots = 4
         vae_tile, vae_stride = 768, 576
-        max_safe_tokens = 9216
+        max_safe_tokens = 16384
     else:
-        # 4 GB VRAM envelope (e.g., RTX 3050 Laptop 3,790 MiB usable)
-        tier = "3tier_nvme_odirect"
+        tier = "hybrid_ram_nvme" if ram_cache_blocks > 0 else "3tier_nvme_odirect"
         host_ring_slots = 4
         vae_tile, vae_stride = 512, 384
-        max_safe_tokens = 6400  # Verified safe up to 1280x1280 / 1536x1024; 1536x1536 (9216) OOMs
+        max_safe_tokens = 16384  # Unlocked up to 2048x2048 via Token-Chunked SwiGLU MLP
 
     w = width or spec.width
     h = height or spec.height
@@ -197,8 +218,7 @@ def auto_config(
     if tokens > max_safe_tokens:
         raise ValueError(
             f"Requested {w}x{h} ({tokens} latent tokens) exceeds safe limit "
-            f"({max_safe_tokens} tokens) for {hw.gpu_name} ({hw.vram_total_mb} MiB VRAM). "
-            f"Use <= 1280x1280 or 1536x1024 on 4 GB VRAM."
+            f"({max_safe_tokens} tokens) for {hw.gpu_name} ({hw.vram_total_mb} MiB VRAM)."
         )
 
     return RuntimeConfig(
@@ -208,6 +228,7 @@ def auto_config(
         width=w,
         height=h,
         host_ring_slots=host_ring_slots,
+        ram_cache_blocks=ram_cache_blocks,
         vae_tile_sample=vae_tile,
         vae_stride_sample=vae_stride,
         max_safe_tokens=max_safe_tokens,

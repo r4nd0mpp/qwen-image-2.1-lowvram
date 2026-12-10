@@ -116,10 +116,10 @@ class QwenImage21Rope:
 
 
 class QwenImage21DiTEngine:
-    def __init__(self, manifest_path: str, device: str = "cuda:0", host_ring_slots: int = 4):
+    def __init__(self, manifest_path: str, device: str = "cuda:0", host_ring_slots: int = 4, ram_cache_blocks: int = 0):
         self.device = torch.device(device)
         self.dtype = torch.bfloat16
-        self.streamer = StaticArenaStreamer(manifest_path, device=device, host_ring_slots=host_ring_slots)
+        self.streamer = StaticArenaStreamer(manifest_path, device=device, host_ring_slots=host_ring_slots, ram_cache_blocks=ram_cache_blocks)
         self.resident = self.streamer.load_resident()
         self.convrot = ConvRotInt8Engine(device=device, dtype=self.dtype)
         self.rope = QwenImage21Rope(theta=10000, axes_dim=(16, 56, 56), device=device)
@@ -264,13 +264,16 @@ class QwenImage21DiTEngine:
                 )
                 attn_out = torch.cat([out_txt, out_img], dim=2)
 
+            del q_bh, k_bh, v_bh, q, k, v, xq, xs
             attn_out = attn_out.transpose(1, 2).reshape(S_cur, self.hidden_dim)
             attn_proj = self.convrot.linear(
                 attn_out, blk["attn.to_out.0.weight"], blk["attn.to_out.0.weight_scale"]
             ).view(1, S_cur, self.hidden_dim)
+            del attn_out
             h = fused_tanh_residual(
                 h, attn_proj, gate1[0], gate1[1] if use_mask else None, target_mask, inplace=True
             )
+            del attn_proj
 
             # --- SwiGLU MLP sublayer ---
             h_mod2 = fused_adaln_modulate(
@@ -280,21 +283,46 @@ class QwenImage21DiTEngine:
                 target_mask,
                 eps=1e-6,
             )
-            # Shared ConvRot-256 + dynamic INT8 quant ONCE for gate_layer and proj
-            xq2, xs2 = self.convrot.quantize_convrot_256(h_mod2.view(S_cur, self.hidden_dim))
-            g_out = _linear_from_quantized(
-                xq2, xs2, blk["img_mlp.gate_layer.weight"], blk["img_mlp.gate_layer.weight_scale"], self.dtype
-            )
-            p_out = _linear_from_quantized(
-                xq2, xs2, blk["img_mlp.proj.weight"], blk["img_mlp.proj.weight_scale"], self.dtype
-            )
-            mlp_mid = fused_swiglu(g_out, p_out, inplace_gate=True)
-            mlp_out = self.convrot.linear(
-                mlp_mid, blk["img_mlp.out.weight"], blk["img_mlp.out.weight_scale"]
-            ).view(1, S_cur, self.hidden_dim)
+            # Token-chunked SwiGLU MLP when S_cur > 4096 (slashes peak int32/BF16 MLP activations 4-8x,
+            # unlocking 1536x1536 and 2048x2048 natively on 4 GB VRAM with zero overhead at <=1024x1024).
+            h_mod2_2d = h_mod2.view(S_cur, self.hidden_dim)
+            if S_cur <= 4096:
+                xq2, xs2 = self.convrot.quantize_convrot_256(h_mod2_2d)
+                g_out = _linear_from_quantized(
+                    xq2, xs2, blk["img_mlp.gate_layer.weight"], blk["img_mlp.gate_layer.weight_scale"], self.dtype
+                )
+                p_out = _linear_from_quantized(
+                    xq2, xs2, blk["img_mlp.proj.weight"], blk["img_mlp.proj.weight_scale"], self.dtype
+                )
+                mlp_mid = fused_swiglu(g_out, p_out, inplace_gate=True)
+                mlp_out = self.convrot.linear(
+                    mlp_mid, blk["img_mlp.out.weight"], blk["img_mlp.out.weight_scale"]
+                ).view(1, S_cur, self.hidden_dim)
+            else:
+                mlp_out_2d = torch.empty((S_cur, self.hidden_dim), device=self.device, dtype=self.dtype)
+                chunk = 2048
+                for s0 in range(0, S_cur, chunk):
+                    s1 = min(s0 + chunk, S_cur)
+                    xq2, xs2 = self.convrot.quantize_convrot_256(h_mod2_2d[s0:s1])
+                    g_out = _linear_from_quantized(
+                        xq2, xs2, blk["img_mlp.gate_layer.weight"], blk["img_mlp.gate_layer.weight_scale"], self.dtype
+                    )
+                    p_out = _linear_from_quantized(
+                        xq2, xs2, blk["img_mlp.proj.weight"], blk["img_mlp.proj.weight_scale"], self.dtype
+                    )
+                    del xq2, xs2
+                    mlp_mid = fused_swiglu(g_out, p_out, inplace_gate=True)
+                    del p_out
+                    mlp_out_2d[s0:s1] = self.convrot.linear(
+                        mlp_mid, blk["img_mlp.out.weight"], blk["img_mlp.out.weight_scale"]
+                    )
+                    del mlp_mid, g_out
+                mlp_out = mlp_out_2d.view(1, S_cur, self.hidden_dim)
+            del h_mod2, h_mod2_2d
             h = fused_tanh_residual(
                 h, mlp_out, gate2[0], gate2[1] if use_mask else None, target_mask, inplace=True
             )
+            del mlp_out
 
         # Ensure compute stream is synced before final resident layers on default stream
         torch.cuda.current_stream(self.device).wait_stream(self.streamer.comp_stream)

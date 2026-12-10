@@ -5,6 +5,7 @@ Examples:
   qwen21 info
   qwen21 generate "A sunlit specialty coffee shop chalkboard menu" -o cafe.png
   qwen21 generate "Botanical sticker, isolated transparent background" --preset hd --rgba -o sticker.png
+  qwen21 serve --port 7860
 """
 
 import argparse
@@ -19,6 +20,7 @@ import torch
 from src.auto_config import PRESETS, auto_config
 from src.dit_engine import QwenImage21DiTEngine, SAMPLE_SIGMAS_TURBO
 from src.generate import ensure_arenas, get_rss_swap_mb
+from src.phase4_high_params import sample_cfg
 from src.phase4_pareto import sample_turbo_taylorseer
 from src.text_encoder import Qwen3VLStreamingTextEncoder
 from src.vae_decoder import QwenImage21VAEDecoder, tensor_to_pil
@@ -30,12 +32,15 @@ DEFAULT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 def generate_image(
     prompt: str,
     output_path: str = "output.png",
-    preset: str = "fast",
+    preset: str = "quality",
     width: Optional[int] = None,
     height: Optional[int] = None,
     seed: int = 1001,
     rgba: bool = False,
+    guidance_scale: float = 1.0,
+    negative_prompt: str = "",
     base_dir: str = DEFAULT_ROOT,
+    warm_dit: Optional[QwenImage21DiTEngine] = None,
 ) -> dict:
     cfg = auto_config(preset=preset, width=width, height=height, base_dir=base_dir)
     dit_manifest, te_manifest = ensure_arenas(base_dir)
@@ -50,13 +55,34 @@ def generate_image(
         te_manifest, tok_dir, cache_dir=os.path.join(base_dir, "outputs/prompt_cache")
     )
     emb, te_s, cache_hit = te.encode_prompt(prompt, use_cache=cfg.use_prompt_cache)
+    uncond_emb = None
+    if guidance_scale > 1.0:
+        uncond_emb, te_neg_s, _ = te.encode_prompt(negative_prompt, use_cache=cfg.use_prompt_cache)
+        te_s += te_neg_s
     del te
     gc.collect()
     torch.cuda.empty_cache()
 
-    # 2. Streaming DiT (TaylorSeer or full 8-step)
-    dit = QwenImage21DiTEngine(dit_manifest, device="cuda:0", host_ring_slots=cfg.host_ring_slots)
-    if cfg.skip_steps:
+    # 2. Streaming DiT (Hybrid RAM+NVMe, TaylorSeer or full 8-step or True CFG)
+    owns_dit = warm_dit is None
+    dit = warm_dit or QwenImage21DiTEngine(
+        dit_manifest,
+        device="cuda:0",
+        host_ring_slots=cfg.host_ring_slots,
+        ram_cache_blocks=cfg.ram_cache_blocks,
+    )
+    if guidance_scale > 1.0 and uncond_emb is not None:
+        latents, stats = sample_cfg(
+            dit,
+            emb,
+            uncond_emb,
+            height=cfg.height,
+            width=cfg.width,
+            seed=seed,
+            sigmas=SAMPLE_SIGMAS_TURBO,
+            guidance_scale=guidance_scale,
+        )
+    elif cfg.skip_steps:
         latents, stats = sample_turbo_taylorseer(
             dit,
             emb,
@@ -76,8 +102,10 @@ def generate_image(
             use_kv_cache=cfg.use_kv_cache,
         )
     latents_cpu = latents.cpu()
-    dit.close()
-    del dit
+    del latents
+    if owns_dit:
+        dit.close()
+        del dit
     gc.collect()
     torch.cuda.empty_cache()
 
@@ -108,7 +136,9 @@ def generate_image(
         "output_path": os.path.abspath(output_path),
         "preset": cfg.preset,
         "tier": cfg.tier,
+        "ram_cache_blocks": cfg.ram_cache_blocks,
         "resolution": f"{cfg.width}x{cfg.height}",
+        "guidance_scale": guidance_scale,
         "rgba": rgba,
         "text_encode_s": round(te_s, 3),
         "text_cache_hit": cache_hit,
@@ -127,19 +157,21 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_info = sub.add_parser("info", help="Show detected hardware, auto-config, and presets")
-    p_info.add_argument("--preset", default="fast", choices=list(PRESETS.keys()))
+    p_info.add_argument("--preset", default="quality", choices=list(PRESETS.keys()))
 
     p_gen = sub.add_parser("generate", help="Generate an image with auto-configured streaming")
     p_gen.add_argument("prompt", help="Text prompt")
     p_gen.add_argument("-o", "--output", default="output.png", help="Output PNG path")
-    p_gen.add_argument("--preset", default="fast", choices=list(PRESETS.keys()))
+    p_gen.add_argument("--preset", default="quality", choices=list(PRESETS.keys()))
     p_gen.add_argument("--width", type=int, default=None)
     p_gen.add_argument("--height", type=int, default=None)
     p_gen.add_argument("--seed", type=int, default=1001)
+    p_gen.add_argument("--cfg", type=float, default=1.0, help="True CFG scale (>1.0 doubles passes for stronger prompt adherence)")
+    p_gen.add_argument("--neg", default="", help="Negative prompt (used when --cfg > 1.0)")
     p_gen.add_argument("--rgba", action="store_true", help="Save native 4-channel RGBA PNG")
     p_gen.add_argument("--root", default=DEFAULT_ROOT, help="Model/arena workspace root")
 
-    p_srv = sub.add_parser("serve", help="Launch minimal local web demo UI")
+    p_srv = sub.add_parser("serve", help="Launch minimal local web demo UI (warm daemon)")
     p_srv.add_argument("--host", default="127.0.0.1")
     p_srv.add_argument("--port", type=int, default=7860)
 
@@ -159,6 +191,8 @@ def main():
             height=args.height,
             seed=args.seed,
             rgba=args.rgba,
+            guidance_scale=args.cfg,
+            negative_prompt=args.neg,
             base_dir=args.root,
         )
         print(json.dumps(res, indent=2))

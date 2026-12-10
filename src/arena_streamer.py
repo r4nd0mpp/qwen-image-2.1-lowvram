@@ -129,6 +129,7 @@ class StaticArenaStreamer:
         manifest_path: str,
         device: str = "cuda:0",
         host_ring_slots: int = 4,
+        ram_cache_blocks: int = 0,
     ):
         self.device = torch.device(device)
         self.base_dir = os.path.dirname(manifest_path)
@@ -162,9 +163,29 @@ class StaticArenaStreamer:
         self._libc.pread.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_longlong]
         self._libc.pread.restype = ctypes.c_ssize_t
 
-        self._use_o_direct = all(buf.data_ptr() % ALIGN == 0 for buf in self.host_ring)
+        self.ram_cache_blocks = max(0, min(int(ram_cache_blocks), self.num_blocks))
+        self.ram_cache: List[torch.Tensor] = [
+            torch.empty(self.block_stride, dtype=torch.uint8, pin_memory=True)
+            for _ in range(self.ram_cache_blocks)
+        ]
+
+        self._use_o_direct = all(buf.data_ptr() % ALIGN == 0 for buf in self.host_ring) and all(
+            buf.data_ptr() % ALIGN == 0 for buf in self.ram_cache
+        )
         flags = os.O_RDONLY | (os.O_DIRECT if self._use_o_direct else 0)
         self._fd = os.open(self.arena_path, flags)
+
+        # Populate pinned RAM cache once via O_DIRECT (zero OS page cache bloat)
+        for bidx in range(self.ram_cache_blocks):
+            ptr = self.ram_cache[bidx].data_ptr()
+            file_off = bidx * self.block_stride
+            got = 0
+            while got < self.block_stride:
+                n = self._libc.pread(self._fd, ctypes.c_void_p(ptr + got), self.block_stride - got, file_off + got)
+                if n <= 0:
+                    err = ctypes.get_errno()
+                    raise OSError(err, os.strerror(err))
+                got += n
 
     def _build_views(self, flat_u8: torch.Tensor) -> Dict[str, torch.Tensor]:
         views = {}
@@ -195,7 +216,7 @@ class StaticArenaStreamer:
 
         def _io_worker():
             try:
-                for bidx in range(self.num_blocks):
+                for bidx in range(self.ram_cache_blocks, self.num_blocks):
                     if stop_ev.is_set():
                         return
                     hslot = free_q.get()
@@ -223,34 +244,38 @@ class StaticArenaStreamer:
                 io_err.append(e)
                 ready_q.put(None)
 
-        th = threading.Thread(target=_io_worker, daemon=True)
-        th.start()
+        th = threading.Thread(target=_io_worker, daemon=True) if self.ram_cache_blocks < self.num_blocks else None
+        if th is not None:
+            th.start()
+
+        def _schedule_h2d(target_bidx: int, vslot: int, wait_done: bool):
+            if target_bidx < self.ram_cache_blocks:
+                with torch.cuda.stream(self.copy_stream):
+                    if wait_done:
+                        self.copy_stream.wait_event(self._done_vram[vslot])
+                    self.vram_ring[vslot].copy_(self.ram_cache[target_bidx], non_blocking=True)
+                    self._ready_vram[vslot].record(self.copy_stream)
+            else:
+                item = ready_q.get()
+                if item is None:
+                    raise io_err[0]
+                _, hslot = item
+                with torch.cuda.stream(self.copy_stream):
+                    if wait_done:
+                        self.copy_stream.wait_event(self._done_vram[vslot])
+                    self.vram_ring[vslot].copy_(self.host_ring[hslot], non_blocking=True)
+                    self._h2d_done[hslot].record(self.copy_stream)
+                    self._ready_vram[vslot].record(self.copy_stream)
+                free_q.put(hslot)
 
         try:
             # Kick off block 0 H2D
-            item0 = ready_q.get()
-            if item0 is None:
-                raise io_err[0]
-            _, hslot0 = item0
-            with torch.cuda.stream(self.copy_stream):
-                self.vram_ring[0].copy_(self.host_ring[hslot0], non_blocking=True)
-                self._h2d_done[hslot0].record(self.copy_stream)
-                self._ready_vram[0].record(self.copy_stream)
-            free_q.put(hslot0)
+            _schedule_h2d(0, 0, wait_done=False)
 
             for bidx in range(self.num_blocks):
                 cur, nxt = bidx & 1, (bidx + 1) & 1
                 if bidx + 1 < self.num_blocks:
-                    item_nxt = ready_q.get()
-                    if item_nxt is None:
-                        raise io_err[0]
-                    _, hslot_nxt = item_nxt
-                    with torch.cuda.stream(self.copy_stream):
-                        self.copy_stream.wait_event(self._done_vram[nxt])
-                        self.vram_ring[nxt].copy_(self.host_ring[hslot_nxt], non_blocking=True)
-                        self._h2d_done[hslot_nxt].record(self.copy_stream)
-                        self._ready_vram[nxt].record(self.copy_stream)
-                    free_q.put(hslot_nxt)
+                    _schedule_h2d(bidx + 1, nxt, wait_done=True)
 
                 with torch.cuda.stream(self.comp_stream):
                     self.comp_stream.wait_event(self._ready_vram[cur])
@@ -262,7 +287,8 @@ class StaticArenaStreamer:
                 free_q.put_nowait(None)
             except Exception:
                 pass
-            th.join(timeout=5.0)
+            if th is not None:
+                th.join(timeout=5.0)
 
     def close(self):
         if self._fd >= 0:
