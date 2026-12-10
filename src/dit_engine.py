@@ -1,0 +1,407 @@
+"""
+Phase 3C: Standalone Low-VRAM Qwen-Image-2.1-Turbo Single-Stream DiT Engine.
+
+Combines:
+  - Phase 3A: StaticArenaStreamer (NVMe O_DIRECT -> 4-slot Pinned RAM -> 2-slot VRAM)
+  - Phase 3B: ConvRotInt8Engine (Triton H_16⊗H_16 + dynamic INT8 + TN _int_mm + fused BF16 epilogue)
+              with shared activation quantization across Q/K/V and Gate/Proj (4 rotations/block instead of 7)
+  - Phase 3C: Fused Triton AdaLN-Zero / tanh-residual / SwiGLU + 3D RoPE + Block-Causal FlashAttention-2
+              with Prefix KV Cache reuse across denoising steps 1..7.
+
+Architecture matches `QwenImage21Transformer2DModel` (diffusers main, Qwen-Image-2.1-Turbo).
+"""
+
+import math
+import time
+from typing import List, Optional, Tuple
+
+import torch
+import torch.nn.functional as F
+
+from src.arena_streamer import StaticArenaStreamer
+from src.convrot_int8 import ConvRotInt8Engine, _dequant_i32_epilogue_kernel
+from src.fused_ops import fused_adaln_modulate, fused_swiglu, fused_tanh_residual
+import triton
+
+
+SAMPLE_SIGMAS_TURBO = [1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568]
+
+
+def _linear_from_quantized(
+    xq: torch.Tensor,
+    xs: torch.Tensor,
+    w_i8: torch.Tensor,
+    w_scale: torch.Tensor,
+    out_dtype: torch.dtype,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Run TN INT8 GEMM + fused BF16 dequant epilogue reusing pre-rotated/quantized (xq, xs)."""
+    M = xq.shape[0]
+    N = w_i8.shape[0]
+    c_i32 = torch._int_mm(xq, w_i8.t())
+    ws = w_scale.reshape(-1)
+    y = torch.empty((M, N), device=xq.device, dtype=out_dtype) if out is None else out.view(M, N)
+    BLOCK_M, BLOCK_N = 32, 128
+    grid = (triton.cdiv(M, BLOCK_M), triton.cdiv(N, BLOCK_N))
+    _dequant_i32_epilogue_kernel[grid](
+        c_i32, xs, ws, y,
+        M, N,
+        c_i32.stride(0), c_i32.stride(1),
+        y.stride(0), y.stride(1),
+        BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N,
+        num_warps=4,
+    )
+    return y
+
+
+def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6, zero_centered: bool = False) -> torch.Tensor:
+    dt = x.dtype
+    xf = x.float()
+    rrms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+    w = (weight.float() + 1.0) if zero_centered else weight.float()
+    return (xf * rrms * w).to(dt)
+
+
+def apply_rotary_emb_complex(x: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
+    """x: [B, S, H, D], freqs_cis: [S, D//2] complex64."""
+    x_c = torch.view_as_complex(x.float().reshape(*x.shape[:-1], -1, 2))
+    out = torch.view_as_real(x_c * freqs_cis.unsqueeze(0).unsqueeze(2)).flatten(3)
+    return out.to(x.dtype)
+
+
+class QwenImage21Rope:
+    def __init__(self, theta: int = 10000, axes_dim: Tuple[int, int, int] = (16, 56, 56), device="cuda"):
+        self.device = torch.device(device)
+        pos_index = torch.arange(8192, device=self.device)
+        neg_index = torch.arange(1024, device=self.device).flip(0) * -1 - 1
+        self.freqs = [
+            torch.cat([self._rope_params(pos_index, d, theta), self._rope_params(neg_index, d, theta)], dim=0)
+            for d in axes_dim
+        ]
+
+    @staticmethod
+    def _rope_params(index: torch.Tensor, dim: int, theta: int) -> torch.Tensor:
+        freqs = torch.outer(
+            index.float(),
+            1.0 / torch.pow(theta, torch.arange(0, dim, 2, device=index.device, dtype=torch.float32).div(dim)),
+        )
+        return torch.polar(torch.ones_like(freqs), freqs)
+
+    def __call__(self, img_shapes: List[Tuple[int, int, int]], image_pad_mask: torch.Tensor) -> torch.Tensor:
+        frame_idx, img_h_idx, img_w_idx = [], [], []
+        cursor, pos = 0, 0
+        total_len = image_pad_mask.shape[-1]
+        is_img = image_pad_mask.tolist()
+
+        for _, h, w in img_shapes:
+            blk_start = is_img.index(True, cursor)
+            tlen = blk_start - cursor
+            frame_idx.extend(range(pos, pos + tlen))
+            pos += tlen
+            cursor = blk_start + h * w
+            frame_idx.extend([pos] * (h * w))
+            pos += max(h, w)
+            img_h_idx.extend([hi for hi in range(-(h - h // 2), h // 2) for _ in range(w)])
+            img_w_idx.extend([wi for _ in range(h) for wi in range(-(w - w // 2), w // 2)])
+
+        if cursor < total_len:
+            frame_idx.extend(range(pos, pos + total_len - cursor))
+
+        f_t = torch.tensor(frame_idx, dtype=torch.long, device=self.device)
+        h_t = f_t.clone()
+        w_t = f_t.clone()
+        h_t[image_pad_mask] = torch.tensor(img_h_idx, dtype=torch.long, device=self.device)
+        w_t[image_pad_mask] = torch.tensor(img_w_idx, dtype=torch.long, device=self.device)
+        return torch.cat([self.freqs[0][f_t], self.freqs[1][h_t], self.freqs[2][w_t]], dim=-1)
+
+
+class QwenImage21DiTEngine:
+    def __init__(self, manifest_path: str, device: str = "cuda:0", host_ring_slots: int = 4):
+        self.device = torch.device(device)
+        self.dtype = torch.bfloat16
+        self.streamer = StaticArenaStreamer(manifest_path, device=device, host_ring_slots=host_ring_slots)
+        self.resident = self.streamer.load_resident()
+        self.convrot = ConvRotInt8Engine(device=device, dtype=self.dtype)
+        self.rope = QwenImage21Rope(theta=10000, axes_dim=(16, 56, 56), device=device)
+
+        # Precompute sinusoidal timestep frequencies (dim=256, max_period=10000)
+        half = 128
+        self.time_freqs = torch.exp(
+            -math.log(10000.0) * torch.arange(0, half, dtype=torch.float32, device=self.device) / half
+        )
+        self.num_layers = self.streamer.num_blocks
+        self.num_heads = 32
+        self.head_dim = 128
+        self.hidden_dim = 4096
+
+    def _timestep_embed(self, timestep: torch.Tensor) -> torch.Tensor:
+        # timestep: [N] in [0, 1] -> scale by 1000
+        args = (timestep.float() * 1000.0)[:, None] * self.time_freqs[None]
+        emb = torch.cat([torch.cos(args), torch.sin(args)], dim=-1).to(self.dtype)
+        h = F.linear(emb, self.resident["time_text_embed.timestep_embedder.linear_1.weight"])
+        h = F.silu(h)
+        h = F.linear(h, self.resident["time_text_embed.timestep_embedder.linear_2.weight"])
+        return h
+
+    def _txt_in(self, encoder_hidden_states: torch.Tensor) -> torch.Tensor:
+        h = rms_norm(encoder_hidden_states, self.resident["txt_in.text_norm.weight"], eps=1e-6, zero_centered=True)
+        h = F.linear(h, self.resident["txt_in.in_layer.weight"])
+        h = F.gelu(h, approximate="tanh")
+        h = F.linear(h, self.resident["txt_in.out_layer.weight"])
+        return h
+
+    def _compute_modulation(self, temb: torch.Tensor) -> torch.Tensor:
+        return F.linear(F.silu(temb), self.resident["modulation.1.weight"])
+
+    @torch.inference_mode()
+    def forward_step(
+        self,
+        latents: torch.Tensor,               # [1, M_img, 64] bf16
+        encoder_hidden_states: torch.Tensor, # [1, L_txt, 4096] bf16 (pre-projected or raw)
+        timestep_val: float,                 # sigma in [0, 1]
+        img_h: int,
+        img_w: int,
+        kv_cache: Optional[List[Tuple[torch.Tensor, torch.Tensor]]] = None,
+        kv_cache_mode: Optional[str] = None, # "extract" | "cached" | None
+        preprojected_txt: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Run one full 32-layer denoising step streaming weights from NVMe O_DIRECT."""
+        M_img = img_h * img_w
+        assert latents.shape == (1, M_img, 64)
+
+        # 1. Input projections
+        img_h_states = F.linear(latents, self.resident["img_in.weight"])  # [1, M_img, 4096]
+        txt_len = encoder_hidden_states.shape[1]
+
+        # Build joint mask & RoPE (T2I layout: [text (txt_len), target image (M_img)])
+        image_pad_mask = torch.cat(
+            [
+                torch.zeros(txt_len, dtype=torch.bool, device=self.device),
+                torch.ones(M_img, dtype=torch.bool, device=self.device),
+            ],
+            dim=0,
+        )
+        rotary_emb = self.rope([(1, img_h, img_w)], image_pad_mask)  # [txt_len + M_img, 64]
+
+        # Timestep + shared modulation: row 0 = real t, row 1 = t=0
+        t_vec = torch.tensor([timestep_val, 0.0], device=self.device, dtype=self.dtype)
+        temb = self._timestep_embed(t_vec)             # [2, 4096]
+        modulation = self._compute_modulation(temb)    # [2, 16384]
+        mod1, mod2 = modulation.chunk(2, dim=-1)       # each [2, 8192]
+        scale1, gate1 = mod1.chunk(2, dim=-1)          # each [2, 4096]
+        scale2, gate2 = mod2.chunk(2, dim=-1)          # each [2, 4096]
+
+        if kv_cache_mode == "cached":
+            # Only target image tokens run through the 32 blocks!
+            h = img_h_states
+            rot_cur = rotary_emb[txt_len:]
+            use_mask = False
+            target_mask = None
+        else:
+            txt_proj = preprojected_txt if preprojected_txt is not None else self._txt_in(encoder_hidden_states)
+            h = torch.cat([txt_proj, img_h_states], dim=1)  # [1, txt_len + M_img, 4096]
+            rot_cur = rotary_emb
+            use_mask = True
+            target_mask = image_pad_mask  # True for target image, False for text prefix
+
+        # Causal mask for text segment during prefill (T2I: single text segment [0:txt_len])
+        # Note: torch SDPA supports is_causal=True natively for [0:txt_len] with zero mask memory!
+        S_cur = h.shape[1]
+
+        for bidx, blk in self.streamer.stream_blocks():
+            # --- Attention sublayer ---
+            h_mod = fused_adaln_modulate(
+                h,
+                scale1[0],
+                scale1[1] if use_mask else None,
+                target_mask,
+                eps=1e-6,
+            )
+            # Shared ConvRot-256 + dynamic INT8 quant ONCE for Q, K, V
+            xq, xs = self.convrot.quantize_convrot_256(h_mod.view(S_cur, self.hidden_dim))
+            q = _linear_from_quantized(xq, xs, blk["attn.to_q.weight"], blk["attn.to_q.weight_scale"], self.dtype)
+            k = _linear_from_quantized(xq, xs, blk["attn.to_k.weight"], blk["attn.to_k.weight_scale"], self.dtype)
+            v = _linear_from_quantized(xq, xs, blk["attn.to_v.weight"], blk["attn.to_v.weight_scale"], self.dtype)
+
+            q = q.view(1, S_cur, self.num_heads, self.head_dim)
+            k = k.view(1, S_cur, self.num_heads, self.head_dim)
+            v = v.view(1, S_cur, self.num_heads, self.head_dim)
+
+            q = rms_norm(q, blk["attn.norm_q.weight"], eps=1e-6, zero_centered=False)
+            k = rms_norm(k, blk["attn.norm_k.weight"], eps=1e-6, zero_centered=False)
+
+            q = apply_rotary_emb_complex(q, rot_cur)
+            k = apply_rotary_emb_complex(k, rot_cur)
+
+            # Transpose to [1, H, S, D] for FlashAttention-2 SDPA
+            q_bh = q.transpose(1, 2)
+            k_bh = k.transpose(1, 2)
+            v_bh = v.transpose(1, 2)
+
+            if kv_cache_mode == "extract" and kv_cache is not None:
+                # Cache prefix K, V in [1, H, txt_len, D]
+                kv_cache[bidx] = (k_bh[:, :, :txt_len].clone(), v_bh[:, :, :txt_len].clone())
+                # Segment 0: text prefix (strictly causal)
+                out_txt = F.scaled_dot_product_attention(
+                    q_bh[:, :, :txt_len], k_bh[:, :, :txt_len], v_bh[:, :, :txt_len], is_causal=True
+                )
+                # Segment 1: target image (bidirectional over [prefix, target])
+                out_img = F.scaled_dot_product_attention(
+                    q_bh[:, :, txt_len:], k_bh, v_bh, is_causal=False
+                )
+                attn_out = torch.cat([out_txt, out_img], dim=2)
+            elif kv_cache_mode == "cached" and kv_cache is not None:
+                ck, cv = kv_cache[bidx]
+                k_full = torch.cat([ck, k_bh], dim=2)
+                v_full = torch.cat([cv, v_bh], dim=2)
+                attn_out = F.scaled_dot_product_attention(q_bh, k_full, v_full, is_causal=False)
+            else:
+                out_txt = F.scaled_dot_product_attention(
+                    q_bh[:, :, :txt_len], k_bh[:, :, :txt_len], v_bh[:, :, :txt_len], is_causal=True
+                )
+                out_img = F.scaled_dot_product_attention(
+                    q_bh[:, :, txt_len:], k_bh, v_bh, is_causal=False
+                )
+                attn_out = torch.cat([out_txt, out_img], dim=2)
+
+            attn_out = attn_out.transpose(1, 2).reshape(S_cur, self.hidden_dim)
+            attn_proj = self.convrot.linear(
+                attn_out, blk["attn.to_out.0.weight"], blk["attn.to_out.0.weight_scale"]
+            ).view(1, S_cur, self.hidden_dim)
+            h = fused_tanh_residual(
+                h, attn_proj, gate1[0], gate1[1] if use_mask else None, target_mask, inplace=True
+            )
+
+            # --- SwiGLU MLP sublayer ---
+            h_mod2 = fused_adaln_modulate(
+                h,
+                scale2[0],
+                scale2[1] if use_mask else None,
+                target_mask,
+                eps=1e-6,
+            )
+            # Shared ConvRot-256 + dynamic INT8 quant ONCE for gate_layer and proj
+            xq2, xs2 = self.convrot.quantize_convrot_256(h_mod2.view(S_cur, self.hidden_dim))
+            g_out = _linear_from_quantized(
+                xq2, xs2, blk["img_mlp.gate_layer.weight"], blk["img_mlp.gate_layer.weight_scale"], self.dtype
+            )
+            p_out = _linear_from_quantized(
+                xq2, xs2, blk["img_mlp.proj.weight"], blk["img_mlp.proj.weight_scale"], self.dtype
+            )
+            mlp_mid = fused_swiglu(g_out, p_out, inplace_gate=True)
+            mlp_out = self.convrot.linear(
+                mlp_mid, blk["img_mlp.out.weight"], blk["img_mlp.out.weight_scale"]
+            ).view(1, S_cur, self.hidden_dim)
+            h = fused_tanh_residual(
+                h, mlp_out, gate2[0], gate2[1] if use_mask else None, target_mask, inplace=True
+            )
+
+        # Ensure compute stream is synced before final resident layers on default stream
+        torch.cuda.current_stream(self.device).wait_stream(self.streamer.comp_stream)
+
+        # Final norm_out + proj_out (only need target image tokens!)
+        h_img = h[:, -M_img:]
+        out_scale = F.linear(F.silu(temb[0]), self.resident["norm_out.linear.weight"])  # [4096]
+        h_img = fused_adaln_modulate(h_img, out_scale, eps=1e-6)
+        noise_pred = F.linear(h_img, self.resident["proj_out.weight"])  # [1, M_img, 64]
+        return noise_pred
+
+    @torch.inference_mode()
+    def sample_turbo(
+        self,
+        encoder_hidden_states: torch.Tensor,
+        height: int = 1024,
+        width: int = 1024,
+        seed: int = 1001,
+        sigmas: Optional[List[float]] = None,
+        use_kv_cache: bool = True,
+    ) -> Tuple[torch.Tensor, dict]:
+        """Run full 8-step FlowMatch Euler Turbo denoising loop and return unpacked latents + telemetry."""
+        img_h, img_w = height // 16, width // 16
+        M_img = img_h * img_w
+        sigmas = list(sigmas or SAMPLE_SIGMAS_TURBO)
+        sigmas_with_zero = sigmas + [0.0]
+
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        # Match diffusers prepare_latents shape: (1, 1, 64, H, W) -> packed (1, H*W, 64)
+        latents = torch.randn((1, 1, 64, img_h, img_w), generator=gen, dtype=self.dtype).to(self.device)
+        latents = latents.view(1, 64, M_img).transpose(1, 2).contiguous()
+
+        preproj_txt = self._txt_in(encoder_hidden_states.to(self.device, self.dtype))
+        kv_cache = [None] * self.num_layers if use_kv_cache else None
+
+        torch.cuda.reset_peak_memory_stats(self.device)
+        step_times = []
+        t_start = time.perf_counter()
+
+        for i, sigma in enumerate(sigmas):
+            t0 = time.perf_counter()
+            kv_mode = "extract" if (use_kv_cache and i == 0) else ("cached" if use_kv_cache else None)
+            noise_pred = self.forward_step(
+                latents=latents,
+                encoder_hidden_states=encoder_hidden_states,
+                timestep_val=sigma,
+                img_h=img_h,
+                img_w=img_w,
+                kv_cache=kv_cache,
+                kv_cache_mode=kv_mode,
+                preprojected_txt=preproj_txt,
+            )
+            dt = sigmas_with_zero[i + 1] - sigma
+            latents = (latents.float() + dt * noise_pred.float()).to(self.dtype)
+            torch.cuda.synchronize(self.device)
+            step_times.append(time.perf_counter() - t0)
+
+        total_s = time.perf_counter() - t_start
+        peak_vram_mb = torch.cuda.max_memory_allocated(self.device) / 1024**2
+        # Unpack to [1, 64, 1, img_h, img_w] for VAE decode
+        latents_5d = latents.transpose(1, 2).reshape(1, 64, 1, img_h, img_w).contiguous()
+        stats = {
+            "total_denoise_s": total_s,
+            "step_times_s": step_times,
+            "mean_step_s": sum(step_times) / len(step_times),
+            "cached_step_s": sum(step_times[1:]) / max(1, len(step_times) - 1),
+            "peak_vram_mb": peak_vram_mb,
+        }
+        return latents_5d, stats
+
+    def close(self):
+        self.streamer.close()
+
+
+def _bench_real_weights():
+    def get_rss_swap():
+        rss = swap = 0.0
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    rss = int(line.split()[1]) / 1024.0
+                elif line.startswith("VmSwap:"):
+                    swap = int(line.split()[1]) / 1024.0
+        return rss, swap
+
+    manifest = "/home/srengg/Documents/qwen-image-2.1-research/models/arena_dit/dit_blocks_manifest.json"
+    engine = QwenImage21DiTEngine(manifest, device="cuda:0", host_ring_slots=4)
+    # Synthetic 64-token prompt embedding for end-to-end DiT timing
+    enc = torch.randn(1, 64, 4096, device="cuda:0", dtype=torch.bfloat16) * 0.5
+    # Warmup 1 step to JIT-compile Triton kernels
+    _ = engine.forward_step(
+        torch.randn(1, 4096, 64, device="cuda:0", dtype=torch.bfloat16),
+        enc, 1.0, 64, 64, kv_cache=[None] * 32, kv_cache_mode="extract"
+    )
+    torch.cuda.synchronize()
+
+    latents, stats = engine.sample_turbo(enc, height=1024, width=1024, seed=1001, use_kv_cache=True)
+    rss, swap = get_rss_swap()
+    print(f"=== REAL 32L Qwen-Image-2.1-Turbo 8-Step 1024x1024 Benchmark ===")
+    print(f"Total 8-step denoise : {stats['total_denoise_s']:.3f} s")
+    print(f"Step 0 (prefill)     : {stats['step_times_s'][0]:.3f} s")
+    print(f"Steps 1-7 (KV-cached): {stats['cached_step_s']:.3f} s/step")
+    print(f"Peak VRAM            : {stats['peak_vram_mb']:.1f} MiB")
+    print(f"Process RSS / Swap   : {rss:.1f} MiB / {swap:.1f} MiB")
+    print(f"Latents shape/finite : {tuple(latents.shape)} | finite={torch.isfinite(latents).all().item()}")
+    engine.close()
+
+
+if __name__ == "__main__":
+    _bench_real_weights()
