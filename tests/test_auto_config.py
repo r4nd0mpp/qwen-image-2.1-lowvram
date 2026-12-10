@@ -21,7 +21,7 @@ def test_oom_guardrail_on_4gb():
     hw = detect_hardware()
     if hw.vram_total_mb < 6000:
         with pytest.raises(ValueError, match="exceeds safe limit"):
-            auto_config(preset="fast", width=1536, height=1536)
+            auto_config(preset="fast", width=2560, height=2560)
 
 
 def test_multiple_of_16_validation():

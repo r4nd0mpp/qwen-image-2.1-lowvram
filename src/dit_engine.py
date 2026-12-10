@@ -21,6 +21,7 @@ import torch.nn.functional as F
 from src.arena_streamer import StaticArenaStreamer
 from src.convrot_int8 import ConvRotInt8Engine, _dequant_i32_epilogue_kernel
 from src.fused_ops import fused_adaln_modulate, fused_swiglu, fused_tanh_residual
+from src.nf4_arena import NF4Unpacker
 import triton
 
 
@@ -129,6 +130,8 @@ class QwenImage21DiTEngine:
         self.streamer = StaticArenaStreamer(manifest_path, device=device, host_ring_slots=host_ring_slots, ram_cache_blocks=ram_cache_blocks)
         self.resident = self.streamer.load_resident()
         self.convrot = ConvRotInt8Engine(device=device, dtype=self.dtype)
+        self.is_nf4 = self.streamer.manifest.get("quant_format") == "nf4_g128_convrot256"
+        self.nf4 = NF4Unpacker(device=device) if self.is_nf4 else None
         self.rope = QwenImage21Rope(theta=10000, axes_dim=(16, 56, 56), device=device)
 
         # Precompute sinusoidal timestep frequencies (dim=256, max_period=10000)
@@ -159,6 +162,11 @@ class QwenImage21DiTEngine:
 
     def _compute_modulation(self, temb: torch.Tensor) -> torch.Tensor:
         return F.linear(F.silu(temb), self.resident["modulation.1.weight"])
+
+    def _w(self, blk: dict, prefix: str):
+        if self.is_nf4:
+            return self.nf4.unpack_to_int8(blk[f"{prefix}.weight_nf4"], blk[f"{prefix}.weight_gscale"])
+        return blk[f"{prefix}.weight"], blk[f"{prefix}.weight_scale"]
 
     @torch.inference_mode()
     def forward_step(
@@ -226,9 +234,9 @@ class QwenImage21DiTEngine:
             )
             # Shared ConvRot-256 + dynamic INT8 quant ONCE for Q, K, V
             xq, xs = self.convrot.quantize_convrot_256(h_mod.view(S_cur, self.hidden_dim))
-            q = _linear_from_quantized(xq, xs, blk["attn.to_q.weight"], blk["attn.to_q.weight_scale"], self.dtype)
-            k = _linear_from_quantized(xq, xs, blk["attn.to_k.weight"], blk["attn.to_k.weight_scale"], self.dtype)
-            v = _linear_from_quantized(xq, xs, blk["attn.to_v.weight"], blk["attn.to_v.weight_scale"], self.dtype)
+            q = _linear_from_quantized(xq, xs, *self._w(blk, "attn.to_q"), self.dtype)
+            k = _linear_from_quantized(xq, xs, *self._w(blk, "attn.to_k"), self.dtype)
+            v = _linear_from_quantized(xq, xs, *self._w(blk, "attn.to_v"), self.dtype)
 
             q = q.view(1, S_cur, self.num_heads, self.head_dim)
             k = k.view(1, S_cur, self.num_heads, self.head_dim)
@@ -274,7 +282,7 @@ class QwenImage21DiTEngine:
             del q_bh, k_bh, v_bh, q, k, v, xq, xs
             attn_out = attn_out.transpose(1, 2).reshape(S_cur, self.hidden_dim)
             attn_proj = self.convrot.linear(
-                attn_out, blk["attn.to_out.0.weight"], blk["attn.to_out.0.weight_scale"]
+                attn_out, *self._w(blk, "attn.to_out.0")
             ).view(1, S_cur, self.hidden_dim)
             del attn_out
             h = fused_tanh_residual(
@@ -296,14 +304,14 @@ class QwenImage21DiTEngine:
             if S_cur <= 4608:
                 xq2, xs2 = self.convrot.quantize_convrot_256(h_mod2_2d)
                 g_out = _linear_from_quantized(
-                    xq2, xs2, blk["img_mlp.gate_layer.weight"], blk["img_mlp.gate_layer.weight_scale"], self.dtype
+                    xq2, xs2, *self._w(blk, "img_mlp.gate_layer"), self.dtype
                 )
                 p_out = _linear_from_quantized(
-                    xq2, xs2, blk["img_mlp.proj.weight"], blk["img_mlp.proj.weight_scale"], self.dtype
+                    xq2, xs2, *self._w(blk, "img_mlp.proj"), self.dtype
                 )
                 mlp_mid = fused_swiglu(g_out, p_out, inplace_gate=True)
                 mlp_out = self.convrot.linear(
-                    mlp_mid, blk["img_mlp.out.weight"], blk["img_mlp.out.weight_scale"]
+                    mlp_mid, *self._w(blk, "img_mlp.out")
                 ).view(1, S_cur, self.hidden_dim)
             else:
                 mlp_out_2d = torch.empty((S_cur, self.hidden_dim), device=self.device, dtype=self.dtype)
@@ -312,16 +320,16 @@ class QwenImage21DiTEngine:
                     s1 = min(s0 + chunk, S_cur)
                     xq2, xs2 = self.convrot.quantize_convrot_256(h_mod2_2d[s0:s1])
                     g_out = _linear_from_quantized(
-                        xq2, xs2, blk["img_mlp.gate_layer.weight"], blk["img_mlp.gate_layer.weight_scale"], self.dtype
+                        xq2, xs2, *self._w(blk, "img_mlp.gate_layer"), self.dtype
                     )
                     p_out = _linear_from_quantized(
-                        xq2, xs2, blk["img_mlp.proj.weight"], blk["img_mlp.proj.weight_scale"], self.dtype
+                        xq2, xs2, *self._w(blk, "img_mlp.proj"), self.dtype
                     )
                     del xq2, xs2
                     mlp_mid = fused_swiglu(g_out, p_out, inplace_gate=True)
                     del p_out
                     mlp_out_2d[s0:s1] = self.convrot.linear(
-                        mlp_mid, blk["img_mlp.out.weight"], blk["img_mlp.out.weight_scale"]
+                        mlp_mid, *self._w(blk, "img_mlp.out")
                     )
                     del mlp_mid, g_out
                 mlp_out = mlp_out_2d.view(1, S_cur, self.hidden_dim)

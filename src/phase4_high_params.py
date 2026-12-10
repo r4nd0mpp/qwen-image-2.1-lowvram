@@ -56,6 +56,7 @@ def sample_cfg(
     seed: int = 1001,
     sigmas: List[float] = SAMPLE_SIGMAS_TURBO,
     guidance_scale: float = 2.5,
+    rescale_phi: float = 0.7,
 ) -> Tuple[torch.Tensor, Dict]:
     img_h, img_w = height // 16, width // 16
     num_tokens = img_h * img_w
@@ -88,6 +89,11 @@ def sample_cfg(
             kv_cache=kv_uncond, kv_cache_mode=kv_mode, preprojected_txt=preproj_uncond,
         )
         v_guided = v_uncond.float() + guidance_scale * (v_cond.float() - v_uncond.float())
+        if rescale_phi > 0.0:
+            std_cond = v_cond.float().std(dim=(1, 2), keepdim=True).clamp(min=1e-6)
+            std_guided = v_guided.std(dim=(1, 2), keepdim=True).clamp(min=1e-6)
+            v_rescaled = v_guided * (std_cond / std_guided)
+            v_guided = rescale_phi * v_rescaled + (1.0 - rescale_phi) * v_guided
         dt = sigmas_with_zero[i + 1] - sigma
         latents = (latents.float() + dt * v_guided).to(dit.dtype)
         torch.cuda.synchronize(dit.device)

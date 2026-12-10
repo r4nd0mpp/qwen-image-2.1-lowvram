@@ -9,6 +9,7 @@ Examples:
 """
 
 import argparse
+import ctypes
 import gc
 import json
 import os
@@ -41,9 +42,16 @@ def generate_image(
     negative_prompt: str = "",
     base_dir: str = DEFAULT_ROOT,
     warm_dit: Optional[QwenImage21DiTEngine] = None,
+    precision: str = "nf4",
 ) -> dict:
     cfg = auto_config(preset=preset, width=width, height=height, base_dir=base_dir)
     dit_manifest, te_manifest = ensure_arenas(base_dir)
+    actual_precision = "int8"
+    if precision == "nf4":
+        nf4_manifest = os.path.join(base_dir, "models/arena_dit_nf4/dit_blocks_nf4_manifest.json")
+        if os.path.exists(nf4_manifest):
+            dit_manifest = nf4_manifest
+            actual_precision = "nf4"
     tok_dir = os.path.join(base_dir, "models/qwen-image-2.1-base-configs/processor")
     vae_cfg = os.path.join(base_dir, "models/qwen-image-2.1-base-configs/vae/config.json")
     vae_st = os.path.join(base_dir, "models/quantized/vae/qwen_image_2.1_vae_bf16.safetensors")
@@ -129,12 +137,25 @@ def generate_image(
     torch.cuda.empty_cache()
 
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-    tensor_to_pil(img_t, rgba=rgba).save(output_path)
+    from PIL.PngImagePlugin import PngInfo
+    pnginfo = PngInfo()
+    pnginfo.add_text("prompt", prompt)
+    pnginfo.add_text("seed", str(seed))
+    pnginfo.add_text("preset", cfg.preset)
+    pnginfo.add_text("precision", actual_precision)
+    pnginfo.add_text("guidance_scale", str(guidance_scale))
+    tensor_to_pil(img_t, rgba=rgba).save(output_path, pnginfo=pnginfo)
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
     rss, swap = get_rss_swap_mb()
 
     return {
         "output_path": os.path.abspath(output_path),
         "preset": cfg.preset,
+        "precision": actual_precision,
+        "seed": seed,
         "tier": cfg.tier,
         "ram_cache_blocks": cfg.ram_cache_blocks,
         "resolution": f"{cfg.width}x{cfg.height}",
@@ -191,6 +212,7 @@ def main():
             height=args.height,
             seed=args.seed,
             rgba=args.rgba,
+            precision=args.precision,
             guidance_scale=args.cfg,
             negative_prompt=args.neg,
             base_dir=args.root,
