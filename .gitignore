@@ -8,3 +8,7 @@ docs/upstream_ref/
 *.safetensors
 *.gguf
 *.pt
+
+*.egg-info/
+build/
+dist/

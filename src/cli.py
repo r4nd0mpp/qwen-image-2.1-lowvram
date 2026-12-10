@@ -1,0 +1,164 @@
+"""
+Instant-use CLI for Qwen-Image-2.1-Turbo on 4 GB+ VRAM (`qwen21`).
+
+Examples:
+  qwen21 info
+  qwen21 generate "A sunlit specialty coffee shop chalkboard menu" -o cafe.png
+  qwen21 generate "Botanical sticker, isolated transparent background" --preset hd --rgba -o sticker.png
+"""
+
+import argparse
+import gc
+import json
+import os
+import time
+from typing import Optional
+
+import torch
+
+from src.auto_config import PRESETS, auto_config
+from src.dit_engine import QwenImage21DiTEngine, SAMPLE_SIGMAS_TURBO
+from src.generate import ensure_arenas, get_rss_swap_mb
+from src.phase4_pareto import sample_turbo_taylorseer
+from src.text_encoder import Qwen3VLStreamingTextEncoder
+from src.vae_decoder import QwenImage21VAEDecoder, tensor_to_pil
+
+
+DEFAULT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+
+
+def generate_image(
+    prompt: str,
+    output_path: str = "output.png",
+    preset: str = "fast",
+    width: Optional[int] = None,
+    height: Optional[int] = None,
+    seed: int = 1001,
+    rgba: bool = False,
+    base_dir: str = DEFAULT_ROOT,
+) -> dict:
+    cfg = auto_config(preset=preset, width=width, height=height, base_dir=base_dir)
+    dit_manifest, te_manifest = ensure_arenas(base_dir)
+    tok_dir = os.path.join(base_dir, "models/qwen-image-2.1-base-configs/processor")
+    vae_cfg = os.path.join(base_dir, "models/qwen-image-2.1-base-configs/vae/config.json")
+    vae_st = os.path.join(base_dir, "models/quantized/vae/qwen_image_2.1_vae_bf16.safetensors")
+
+    t_all = time.perf_counter()
+
+    # 1. Streaming Text Encoder (with disk cache)
+    te = Qwen3VLStreamingTextEncoder(
+        te_manifest, tok_dir, cache_dir=os.path.join(base_dir, "outputs/prompt_cache")
+    )
+    emb, te_s, cache_hit = te.encode_prompt(prompt, use_cache=cfg.use_prompt_cache)
+    del te
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    # 2. Streaming DiT (TaylorSeer or full 8-step)
+    dit = QwenImage21DiTEngine(dit_manifest, device="cuda:0", host_ring_slots=cfg.host_ring_slots)
+    if cfg.skip_steps:
+        latents, stats = sample_turbo_taylorseer(
+            dit,
+            emb,
+            height=cfg.height,
+            width=cfg.width,
+            seed=seed,
+            sigmas=SAMPLE_SIGMAS_TURBO,
+            skip_steps=set(cfg.skip_steps),
+        )
+    else:
+        latents, stats = dit.sample_turbo(
+            emb.to("cuda:0", dtype=torch.bfloat16),
+            height=cfg.height,
+            width=cfg.width,
+            seed=seed,
+            sigmas=SAMPLE_SIGMAS_TURBO,
+            use_kv_cache=cfg.use_kv_cache,
+        )
+    latents_cpu = latents.cpu()
+    dit.close()
+    del dit
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    # 3. Tiled RGBA VAE Decoder
+    vae = QwenImage21VAEDecoder(vae_cfg)
+    vae.load_safetensors(vae_st)
+    vae = vae.to(device="cuda:0", dtype=torch.bfloat16).eval()
+    torch.cuda.reset_peak_memory_stats("cuda:0")
+    t_vae = time.perf_counter()
+    img_t = vae.decode_tiled(
+        latents_cpu,
+        tile_sample=cfg.vae_tile_sample,
+        stride_sample=cfg.vae_stride_sample,
+        denormalize=True,
+    )
+    torch.cuda.synchronize("cuda:0")
+    vae_s = time.perf_counter() - t_vae
+    vae_vram = torch.cuda.max_memory_allocated("cuda:0") / 1024**2
+    del vae
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+    tensor_to_pil(img_t, rgba=rgba).save(output_path)
+    rss, swap = get_rss_swap_mb()
+
+    return {
+        "output_path": os.path.abspath(output_path),
+        "preset": cfg.preset,
+        "tier": cfg.tier,
+        "resolution": f"{cfg.width}x{cfg.height}",
+        "rgba": rgba,
+        "text_encode_s": round(te_s, 3),
+        "text_cache_hit": cache_hit,
+        "denoise_s": round(stats["total_denoise_s"], 3),
+        "vae_s": round(vae_s, 3),
+        "total_s": round(time.perf_counter() - t_all, 3),
+        "dit_peak_vram_mb": round(stats["peak_vram_mb"], 1),
+        "vae_peak_vram_mb": round(vae_vram, 1),
+        "rss_mb": round(rss, 1),
+        "swap_mb": round(swap, 1),
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="qwen21", description="Qwen-Image-2.1-Turbo 4 GB VRAM CLI")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_info = sub.add_parser("info", help="Show detected hardware, auto-config, and presets")
+    p_info.add_argument("--preset", default="fast", choices=list(PRESETS.keys()))
+
+    p_gen = sub.add_parser("generate", help="Generate an image with auto-configured streaming")
+    p_gen.add_argument("prompt", help="Text prompt")
+    p_gen.add_argument("-o", "--output", default="output.png", help="Output PNG path")
+    p_gen.add_argument("--preset", default="fast", choices=list(PRESETS.keys()))
+    p_gen.add_argument("--width", type=int, default=None)
+    p_gen.add_argument("--height", type=int, default=None)
+    p_gen.add_argument("--seed", type=int, default=1001)
+    p_gen.add_argument("--rgba", action="store_true", help="Save native 4-channel RGBA PNG")
+    p_gen.add_argument("--root", default=DEFAULT_ROOT, help="Model/arena workspace root")
+
+    args = ap.parse_args()
+    if args.cmd == "info":
+        cfg = auto_config(preset=args.preset, base_dir=DEFAULT_ROOT)
+        print(json.dumps(cfg.to_dict(), indent=2))
+        print("\nAvailable presets:")
+        for k, v in PRESETS.items():
+            print(f"  {k:8s} | {v.width:4d}x{v.height:<4d} | ~{v.est_vram_mb} MiB VRAM | {v.description}")
+    elif args.cmd == "generate":
+        res = generate_image(
+            prompt=args.prompt,
+            output_path=args.output,
+            preset=args.preset,
+            width=args.width,
+            height=args.height,
+            seed=args.seed,
+            rgba=args.rgba,
+            base_dir=args.root,
+        )
+        print(json.dumps(res, indent=2))
+
+
+if __name__ == "__main__":
+    main()
