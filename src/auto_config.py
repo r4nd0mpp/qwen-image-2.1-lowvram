@@ -189,9 +189,9 @@ def auto_config(
     hw = detect_hardware(base_dir)
     spec = PRESETS[preset]
 
-    # Hybrid RAM+NVMe cache budget: keep >=3.8 GiB free for OS + Python + TE/VAE
-    budget_gb = max(0.0, hw.ram_available_gb - 3.8)
-    ram_cache_blocks = min(32, int(budget_gb / 0.21))  # 208.17 MiB per DiT block
+    # Keep host RAM lean on <=16 GiB laptops; only enable hybrid RAM block cache when >=12 GiB free RAM
+    budget_gb = max(0.0, hw.ram_available_gb - 10.0)
+    ram_cache_blocks = min(32, int(budget_gb / 0.21))
 
     if hw.vram_total_mb >= 12000:
         tier = "resident_vram"

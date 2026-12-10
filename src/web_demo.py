@@ -232,7 +232,7 @@ def api_generate(req: GenerateRequest):
 
     try:
         with _GPU_LOCK:
-            warm_dit = _get_warm_dit()
+            warm_dit = None
             res = generate_image(
                 prompt=req.prompt,
                 output_path=out_path,
@@ -261,8 +261,20 @@ def api_image(filename: str):
     return FileResponse(path, media_type="image/png")
 
 
+
+@app.post("/api/unload")
+def api_unload():
+    global _WARM_DIT
+    import gc, torch
+    with _GPU_LOCK:
+        if _WARM_DIT is not None:
+            _WARM_DIT.close()
+            _WARM_DIT = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    return {"status": "unloaded"}
+
 def run_server(host: str = "127.0.0.1", port: int = 7860):
     import uvicorn
-    # Pre-warm DiT + Hybrid RAM cache on server startup
-    _get_warm_dit()
     uvicorn.run(app, host=host, port=port)
