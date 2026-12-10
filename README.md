@@ -16,6 +16,8 @@ qwen21 generate "A sunlit specialty coffee shop chalkboard menu" -o cafe.png
 # Generate a native transparent RGBA sticker at 1280x1280
 qwen21 generate "Botanical eucalyptus wreath sticker, isolated transparent background" \
   --preset hd --rgba -o sticker.png
+# Launch the local web testing UI (http://127.0.0.1:7860)
+qwen21 serve --port 7860
 ```
 
 ## Presets (Measured on RTX 3050 4 GB, `0.0 MiB` Swap)

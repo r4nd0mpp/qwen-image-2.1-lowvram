@@ -139,6 +139,10 @@ def main():
     p_gen.add_argument("--rgba", action="store_true", help="Save native 4-channel RGBA PNG")
     p_gen.add_argument("--root", default=DEFAULT_ROOT, help="Model/arena workspace root")
 
+    p_srv = sub.add_parser("serve", help="Launch minimal local web demo UI")
+    p_srv.add_argument("--host", default="127.0.0.1")
+    p_srv.add_argument("--port", type=int, default=7860)
+
     args = ap.parse_args()
     if args.cmd == "info":
         cfg = auto_config(preset=args.preset, base_dir=DEFAULT_ROOT)
@@ -158,6 +162,9 @@ def main():
             base_dir=args.root,
         )
         print(json.dumps(res, indent=2))
+    elif args.cmd == "serve":
+        from src.web_demo import run_server
+        run_server(host=args.host, port=args.port)
 
 
 if __name__ == "__main__":
