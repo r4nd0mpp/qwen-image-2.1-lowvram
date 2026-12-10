@@ -191,11 +191,16 @@ class StaticArenaStreamer:
             e.record(self.comp_stream)
 
         io_err: List[BaseException] = []
+        stop_ev = threading.Event()
 
         def _io_worker():
             try:
                 for bidx in range(self.num_blocks):
+                    if stop_ev.is_set():
+                        return
                     hslot = free_q.get()
+                    if hslot is None or stop_ev.is_set():
+                        return
                     self._h2d_done[hslot].synchronize()
                     ptr = self.host_ring[hslot].data_ptr()
                     file_off = bidx * self.block_stride
@@ -252,7 +257,12 @@ class StaticArenaStreamer:
                     yield bidx, self.vram_views[cur]
                     self._done_vram[cur].record(self.comp_stream)
         finally:
-            th.join()
+            stop_ev.set()
+            try:
+                free_q.put_nowait(None)
+            except Exception:
+                pass
+            th.join(timeout=5.0)
 
     def close(self):
         if self._fd >= 0:
