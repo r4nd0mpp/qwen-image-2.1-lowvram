@@ -232,6 +232,15 @@ def main():
     p_gen.add_argument("--neg", default="", help="Negative prompt (used when --cfg > 1.0)")
     p_gen.add_argument("--rgba", action="store_true", help="Save native 4-channel RGBA PNG")
     p_gen.add_argument("--root", default=DEFAULT_ROOT, help="Model/arena workspace root")
+    p_gen.add_argument("--precision", default="nf4", choices=["nf4", "int8", "gguf_nf4"], help="DiT weights (nf4, int8, gguf_nf4)")
+    p_gen.add_argument("--init-image", default=None, help="Optional reference image path for Img2Img editing")
+    p_gen.add_argument("--strength", type=float, default=0.65, help="Img2Img denoise strength (0.15-1.0)")
+    p_gen.add_argument("--lora", default=None, help="Optional .safetensors LoRA adapter path")
+    p_gen.add_argument("--lora-strength", type=float, default=1.0, help="LoRA adapter strength")
+
+    p_gguf = sub.add_parser("pack-gguf", help="Pack a Qwen-Image-2.1 .gguf checkpoint into 4K NF4 arena")
+    p_gguf.add_argument("gguf_path", help="Path to .gguf file")
+    p_gguf.add_argument("--out", default="models/arena_dit_base_nf4", help="Output arena directory")
 
     p_srv = sub.add_parser("serve", help="Launch minimal local web demo UI (warm daemon)")
     p_srv.add_argument("--host", default="127.0.0.1")
@@ -263,6 +272,10 @@ def main():
             base_dir=args.root,
         )
         print(json.dumps(res, indent=2))
+    elif args.cmd == "pack-gguf":
+        from src.gguf_packer import pack_gguf_to_nf4_arena
+        man = pack_gguf_to_nf4_arena(args.gguf_path, args.out)
+        print(json.dumps({"manifest": man}))
     elif args.cmd == "serve":
         from src.web_demo import run_server
         run_server(host=args.host, port=args.port)

@@ -166,8 +166,9 @@ HTML_PAGE = """<!doctype html>
         <div>
           <label for="precision">Precision</label>
           <select id="precision">
-            <option value="nf4" selected>NF4 Fast (~21s, 1.5 GiB)</option>
-            <option value="int8">INT8 Max Fidelity (~28-35s)</option>
+            <option value="nf4" selected>Turbo NF4 (~21s, 1.5 GiB)</option>
+            <option value="int8">Turbo INT8 (~28-35s, Max Fidelity)</option>
+            <option value="gguf_nf4">GGUF Q4_K_M → NF4 (~21s, 1.5 GiB)</option>
           </select>
         </div>
       </div>
@@ -383,9 +384,11 @@ def index():
 def api_info():
     cfg = auto_config(preset="fast", base_dir=DEFAULT_ROOT)
     nf4_ready = os.path.exists(os.path.join(DEFAULT_ROOT, "models/arena_dit_nf4/dit_blocks_nf4_manifest.json"))
+    gguf_ready = os.path.exists(os.path.join(DEFAULT_ROOT, "models/arena_dit_base_nf4/dit_blocks_nf4_manifest.json"))
     return {
         "config": cfg.to_dict(),
         "nf4_ready": nf4_ready,
+        "gguf_ready": gguf_ready,
         "loras": list_available_loras(DEFAULT_ROOT),
         "presets": [
             {
@@ -423,8 +426,8 @@ def api_history(limit: int = 12):
 def api_generate(req: GenerateRequest):
     if not req.prompt.strip():
         raise HTTPException(status_code=400, detail="Prompt cannot be empty.")
-    if req.precision not in ("nf4", "int8"):
-        raise HTTPException(status_code=400, detail="Precision must be 'nf4' or 'int8'.")
+    if req.precision not in ("nf4", "int8", "gguf_nf4"):
+        raise HTTPException(status_code=400, detail="Precision must be 'nf4', 'int8', or 'gguf_nf4'.")
     try:
         auto_config(preset=req.preset, width=req.width, height=req.height, base_dir=DEFAULT_ROOT)
     except ValueError as e:

@@ -99,3 +99,9 @@ Because ConvRot-256 Hadamard rotation Gaussianizes weight distributions, Group-1
 ### 3.3 Web Studio & Persistent `systemd --user` Service
 - Added Img2Img file upload + edit-from-history, LoRA adapter dropdown (`models/loras/`), one-click photographic prompt-builder chips, and `/api/history` thumbnail gallery to `src/web_demo.py`.
 - Installed `~/.config/systemd/user/qwen21-web.service` for permanent background availability on `http://127.0.0.1:7860`.
+
+### 3.4 GGUF (`Q4_K_M` / `Q6_K` / `BF16`) → ConvRot-256 NF4 Arena Packer (`src/gguf_packer.py`)
+- Pure Python/PyTorch GGUF v3 parser + vectorized `Q4_K` and `Q6_K` dequantizers (zero external `gguf` dependency).
+- Packed `models/qwen-image-2.1-Abenzerps-GGUF/qwen-image-2.1-Q4_K_M.gguf` (4.3 GiB) → `models/arena_dit_base_nf4/` (**`3.35 GiB`**, `14.14 s` pack time).
+- Verified `1024 × 1024` 8-step inference on `typo_book_cover`: **`24.26 s` denoise**, **`1,557.9 MiB` peak VRAM**, **`100%` Tesseract OCR recall (`1.0`)**.
+- Exposed via `qwen21 pack-gguf <file.gguf>`, `qwen21 generate --precision gguf_nf4`, and the Web Studio Precision selector.
