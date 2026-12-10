@@ -76,3 +76,26 @@ Because ConvRot-256 Hadamard rotation Gaussianizes weight distributions, Group-1
 - **VRAM:** `1,923 MiB → 1,492 MiB` (**-431 MiB**, `< 1.5 GiB` peak VRAM at native `1024²`).
 - **Host RAM:** `2,716 MiB → 2,037 MiB` (**-679 MiB** peak RSS) + `libc.malloc_trim(0)` after each request to return freed heap arenas to the OS.
 - **Swap:** **`0.0 MiB`** across all runs.
+
+---
+
+## 3. Phase 8: Generic Runtime LoRA Loader, Tiled VAE Encoder (Img2Img), & Persistent Studio Service
+
+### 3.1 Generic Runtime LoRA Adapter (`src/lora_loader.py` + `src/dit_engine.py`)
+- Supports both `diffusers` (`transformer_blocks.N.*.lora_A/B`) and Kohya/ComfyUI (`lora_unet_transformer_blocks_N_*.lora_down/up`) `.safetensors` adapters across all 7 DiT linear projections per block.
+- Computes $\Delta y = \text{scale} \cdot ((x A^T) B^T)$ in BF16 on the unrotated activation `x` and adds it directly to the ConvRot-256 INT8/NF4 linear output — **zero arena repacking**, `< 150 MiB` VRAM for rank 16–32.
+- Equivalence unit test vs. dense $W_{\text{eff}} = W_{\text{base}} + \text{scale} \cdot (B A)$: **`cos = 0.999994`**.
+
+### 3.2 Standalone Tiled RGBA VAE Encoder & FlowMatch Img2Img (`src/vae_encoder.py`)
+- Exact single-frame port of `AutoencoderKLQwenImage21` encoder (including `QwenImage21AvgDown3D` residual shortcuts).
+- **`1024 × 1024` Encode → Decode Round-Trip Verification (`typo_book_cover.png`):**
+  - Encode time: **`1.47 s`** | Peak VRAM: **`488.7 MiB`** | Latent shape: `(1, 64, 1, 64, 64)`
+  - Reconstruction quality: **`PSNR = 42.47 dB`**, **`SSIM = 0.9939`**
+- **End-to-End `1024 × 1024` FlowMatch Img2Img (`strength = 0.6`, 5 Turbo steps, NF4):**
+  - VAE Encode: `1.81 s` | Denoise: **`15.24 s`** | VAE Decode: `3.51 s`
+  - Peak DiT VRAM: **`1,539.5 MiB`** | Peak VAE VRAM: `1,302.0 MiB` | Swap: **`0.0 MiB`**
+  - Source structure retention: `SSIM = 0.8275`, `PSNR = 18.29 dB`
+
+### 3.3 Web Studio & Persistent `systemd --user` Service
+- Added Img2Img file upload + edit-from-history, LoRA adapter dropdown (`models/loras/`), one-click photographic prompt-builder chips, and `/api/history` thumbnail gallery to `src/web_demo.py`.
+- Installed `~/.config/systemd/user/qwen21-web.service` for permanent background availability on `http://127.0.0.1:7860`.

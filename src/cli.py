@@ -43,6 +43,10 @@ def generate_image(
     base_dir: str = DEFAULT_ROOT,
     warm_dit: Optional[QwenImage21DiTEngine] = None,
     precision: str = "nf4",
+    init_image_path: Optional[str] = None,
+    strength: float = 0.65,
+    lora_path: Optional[str] = None,
+    lora_strength: float = 1.0,
 ) -> dict:
     cfg = auto_config(preset=preset, width=width, height=height, base_dir=base_dir)
     dit_manifest, te_manifest = ensure_arenas(base_dir)
@@ -71,15 +75,49 @@ def generate_image(
     gc.collect()
     torch.cuda.empty_cache()
 
-    # 2. Streaming DiT (Hybrid RAM+NVMe, TaylorSeer or full 8-step or True CFG)
+    # 1b. Optional Tiled RGBA VAE Encode (Image-to-Image / Reference Editing)
+    init_latents = None
+    vae_enc_s = 0.0
+    if init_image_path:
+        from PIL import Image as PILImage
+        from src.vae_encoder import QwenImage21VAEEncoder, pil_to_vae_tensor
+
+        t_enc = time.perf_counter()
+        enc = QwenImage21VAEEncoder(vae_cfg)
+        enc.load_safetensors(vae_st)
+        enc = enc.to(device="cuda:0", dtype=torch.bfloat16).eval()
+        x_in = pil_to_vae_tensor(PILImage.open(init_image_path), cfg.width, cfg.height)
+        init_latents = enc.encode_tiled(
+            x_in, tile_sample=cfg.vae_tile_sample, stride_sample=cfg.vae_stride_sample, normalize=True
+        )
+        torch.cuda.synchronize("cuda:0")
+        vae_enc_s = time.perf_counter() - t_enc
+        del enc, x_in
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    # 2. Streaming DiT (Hybrid RAM+NVMe, TaylorSeer or full 8-step or True CFG or Img2Img)
     owns_dit = warm_dit is None
     dit = warm_dit or QwenImage21DiTEngine(
         dit_manifest,
         device="cuda:0",
         host_ring_slots=cfg.host_ring_slots,
         ram_cache_blocks=cfg.ram_cache_blocks,
+        lora_path=lora_path,
+        lora_strength=lora_strength,
     )
-    if guidance_scale > 1.0 and uncond_emb is not None:
+    if init_latents is not None:
+        latents, stats = dit.sample_turbo(
+            emb.to("cuda:0", dtype=torch.bfloat16),
+            height=cfg.height,
+            width=cfg.width,
+            seed=seed,
+            sigmas=SAMPLE_SIGMAS_TURBO,
+            use_kv_cache=cfg.use_kv_cache,
+            init_latents=init_latents,
+            strength=strength,
+        )
+    elif guidance_scale > 1.0 and uncond_emb is not None:
         latents, stats = sample_cfg(
             dit,
             emb,
@@ -164,7 +202,10 @@ def generate_image(
         "text_encode_s": round(te_s, 3),
         "text_cache_hit": cache_hit,
         "denoise_s": round(stats["total_denoise_s"], 3),
+        "vae_encode_s": round(vae_enc_s, 3),
         "vae_s": round(vae_s, 3),
+        "mode": "img2img" if init_image_path else "t2i",
+        "lora": os.path.basename(lora_path) if lora_path else None,
         "total_s": round(time.perf_counter() - t_all, 3),
         "dit_peak_vram_mb": round(stats["peak_vram_mb"], 1),
         "vae_peak_vram_mb": round(vae_vram, 1),
@@ -213,6 +254,10 @@ def main():
             seed=args.seed,
             rgba=args.rgba,
             precision=args.precision,
+            init_image_path=args.init_image,
+            strength=args.strength,
+            lora_path=args.lora,
+            lora_strength=args.lora_strength,
             guidance_scale=args.cfg,
             negative_prompt=args.neg,
             base_dir=args.root,

@@ -22,6 +22,7 @@ from src.arena_streamer import StaticArenaStreamer
 from src.convrot_int8 import ConvRotInt8Engine, _dequant_i32_epilogue_kernel
 from src.fused_ops import fused_adaln_modulate, fused_swiglu, fused_tanh_residual
 from src.nf4_arena import NF4Unpacker
+from src.lora_loader import DiTLoRAAdapter
 import triton
 
 
@@ -124,7 +125,7 @@ class QwenImage21Rope:
 
 
 class QwenImage21DiTEngine:
-    def __init__(self, manifest_path: str, device: str = "cuda:0", host_ring_slots: int = 4, ram_cache_blocks: int = 0):
+    def __init__(self, manifest_path: str, device: str = "cuda:0", host_ring_slots: int = 4, ram_cache_blocks: int = 0, lora_path: Optional[str] = None, lora_strength: float = 1.0):
         self.device = torch.device(device)
         self.dtype = torch.bfloat16
         self.streamer = StaticArenaStreamer(manifest_path, device=device, host_ring_slots=host_ring_slots, ram_cache_blocks=ram_cache_blocks)
@@ -132,6 +133,7 @@ class QwenImage21DiTEngine:
         self.convrot = ConvRotInt8Engine(device=device, dtype=self.dtype)
         self.is_nf4 = self.streamer.manifest.get("quant_format") == "nf4_g128_convrot256"
         self.nf4 = NF4Unpacker(device=device) if self.is_nf4 else None
+        self.lora = DiTLoRAAdapter(lora_path, strength=lora_strength, device=device, dtype=self.dtype) if lora_path else None
         self.rope = QwenImage21Rope(theta=10000, axes_dim=(16, 56, 56), device=device)
 
         # Precompute sinusoidal timestep frequencies (dim=256, max_period=10000)
@@ -233,10 +235,15 @@ class QwenImage21DiTEngine:
                 eps=1e-6,
             )
             # Shared ConvRot-256 + dynamic INT8 quant ONCE for Q, K, V
-            xq, xs = self.convrot.quantize_convrot_256(h_mod.view(S_cur, self.hidden_dim))
+            h_mod_2d = h_mod.view(S_cur, self.hidden_dim)
+            xq, xs = self.convrot.quantize_convrot_256(h_mod_2d)
             q = _linear_from_quantized(xq, xs, *self._w(blk, "attn.to_q"), self.dtype)
             k = _linear_from_quantized(xq, xs, *self._w(blk, "attn.to_k"), self.dtype)
             v = _linear_from_quantized(xq, xs, *self._w(blk, "attn.to_v"), self.dtype)
+            if self.lora is not None:
+                self.lora.apply(bidx, "attn.to_q", h_mod_2d, q)
+                self.lora.apply(bidx, "attn.to_k", h_mod_2d, k)
+                self.lora.apply(bidx, "attn.to_v", h_mod_2d, v)
 
             q = q.view(1, S_cur, self.num_heads, self.head_dim)
             k = k.view(1, S_cur, self.num_heads, self.head_dim)
@@ -281,9 +288,12 @@ class QwenImage21DiTEngine:
 
             del q_bh, k_bh, v_bh, q, k, v, xq, xs
             attn_out = attn_out.transpose(1, 2).reshape(S_cur, self.hidden_dim)
-            attn_proj = self.convrot.linear(
+            attn_proj_2d = self.convrot.linear(
                 attn_out, *self._w(blk, "attn.to_out.0")
-            ).view(1, S_cur, self.hidden_dim)
+            )
+            if self.lora is not None:
+                self.lora.apply(bidx, "attn.to_out.0", attn_out, attn_proj_2d)
+            attn_proj = attn_proj_2d.view(1, S_cur, self.hidden_dim)
             del attn_out
             h = fused_tanh_residual(
                 h, attn_proj, gate1[0], gate1[1] if use_mask else None, target_mask, inplace=True
@@ -309,10 +319,16 @@ class QwenImage21DiTEngine:
                 p_out = _linear_from_quantized(
                     xq2, xs2, *self._w(blk, "img_mlp.proj"), self.dtype
                 )
+                if self.lora is not None:
+                    self.lora.apply(bidx, "img_mlp.gate_layer", h_mod2_2d, g_out)
+                    self.lora.apply(bidx, "img_mlp.proj", h_mod2_2d, p_out)
                 mlp_mid = fused_swiglu(g_out, p_out, inplace_gate=True)
-                mlp_out = self.convrot.linear(
+                mlp_out_2d = self.convrot.linear(
                     mlp_mid, *self._w(blk, "img_mlp.out")
-                ).view(1, S_cur, self.hidden_dim)
+                )
+                if self.lora is not None:
+                    self.lora.apply(bidx, "img_mlp.out", mlp_mid, mlp_out_2d)
+                mlp_out = mlp_out_2d.view(1, S_cur, self.hidden_dim)
             else:
                 mlp_out_2d = torch.empty((S_cur, self.hidden_dim), device=self.device, dtype=self.dtype)
                 chunk = 2048
@@ -358,17 +374,29 @@ class QwenImage21DiTEngine:
         seed: int = 1001,
         sigmas: Optional[List[float]] = None,
         use_kv_cache: bool = True,
+        init_latents: Optional[torch.Tensor] = None,
+        strength: float = 0.7,
     ) -> Tuple[torch.Tensor, dict]:
-        """Run full 8-step FlowMatch Euler Turbo denoising loop and return unpacked latents + telemetry."""
+        """Run full or partial (Img2Img) FlowMatch Euler Turbo denoising loop."""
         img_h, img_w = height // 16, width // 16
         M_img = img_h * img_w
         sigmas = list(sigmas or SAMPLE_SIGMAS_TURBO)
-        sigmas_with_zero = sigmas + [0.0]
 
         gen = torch.Generator(device="cpu").manual_seed(seed)
-        # Match diffusers prepare_latents shape: (1, 1, 64, H, W) -> packed (1, H*W, 64)
-        latents = torch.randn((1, 1, 64, img_h, img_w), generator=gen, dtype=self.dtype).to(self.device)
-        latents = latents.view(1, 64, M_img).transpose(1, 2).contiguous()
+        noise = torch.randn((1, 1, 64, img_h, img_w), generator=gen, dtype=self.dtype).to(self.device)
+        noise = noise.view(1, 64, M_img).transpose(1, 2).contiguous()
+
+        if init_latents is not None:
+            s_clamped = max(0.15, min(1.0, float(strength)))
+            n_run = max(1, min(len(sigmas), int(round(s_clamped * len(sigmas)))))
+            sigmas = sigmas[-n_run:]
+            sigma0 = sigmas[0]
+            z0 = init_latents.to(device=self.device, dtype=torch.float32).view(1, 64, M_img).transpose(1, 2).contiguous()
+            latents = ((1.0 - sigma0) * z0 + sigma0 * noise.float()).to(self.dtype)
+        else:
+            latents = noise
+
+        sigmas_with_zero = sigmas + [0.0]
 
         preproj_txt = self._txt_in(encoder_hidden_states.to(self.device, self.dtype))
         kv_cache = [None] * self.num_layers if use_kv_cache else None
