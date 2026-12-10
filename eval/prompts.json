@@ -1,0 +1,92 @@
+[
+  {
+    "id": "typo_cafe_sign",
+    "category": "dense_typography",
+    "seed": 1001,
+    "width": 1024,
+    "height": 1024,
+    "rgba": false,
+    "prompt": "A sunlit specialty coffee shop chalkboard menu in Phnom Penh reading 'MORNING ROAST' at the top, followed by 'ESPRESSO $2.50', 'FLAT WHITE $3.25', 'ICED MATCHA $3.75', and 'OPEN 7AM - 6PM' at the bottom, crisp hand-lettered chalk typography, warm bokeh background, shot on 50mm lens"
+  },
+  {
+    "id": "typo_book_cover",
+    "category": "dense_typography",
+    "seed": 1002,
+    "width": 1024,
+    "height": 1024,
+    "rgba": false,
+    "prompt": "Minimalist Swiss graphic design poster on textured matte cream paper with bold black Helvetica text reading 'ARCHITECTURAL ACOUSTICS' and smaller red subheading 'SYMPOSIUM 2026 — ZURICH', clean geometric grid layout, sharp print edges"
+  },
+  {
+    "id": "portrait_hands_artisan",
+    "category": "faces_and_hands",
+    "seed": 1003,
+    "width": 1024,
+    "height": 1024,
+    "rgba": false,
+    "prompt": "Close-up editorial portrait of an elderly ceramicist holding a wet stoneware teacup with both hands in a sunlit pottery studio, natural skin pores, clay dust on fingers, soft window rim light, shallow depth of field"
+  },
+  {
+    "id": "portrait_dual_expression",
+    "category": "faces_and_hands",
+    "seed": 1004,
+    "width": 1024,
+    "height": 1024,
+    "rgba": false,
+    "prompt": "Candid street photograph of two young musicians sitting on wooden steps at dusk, one tuning an acoustic guitar with both hands visible on the frets and pegs, the other laughing while holding sheet music, natural film grain, 35mm photography"
+  },
+  {
+    "id": "texture_watch_macro",
+    "category": "fine_textures",
+    "seed": 1005,
+    "width": 1024,
+    "height": 1024,
+    "rgba": false,
+    "prompt": "Extreme macro studio photograph of a mechanical skeleton wristwatch resting on brushed titanium, intricate brass gears, ruby jewels, blued steel screws, fine radial guilloche dial engraving, crisp specular highlights"
+  },
+  {
+    "id": "texture_silk_embroidery",
+    "category": "fine_textures",
+    "seed": 1006,
+    "width": 1024,
+    "height": 1024,
+    "rgba": false,
+    "prompt": "Top-down macro photograph of traditional golden silk ikat textile with intricate geometric weaving, individual spun silk threads, metallic gold embroidery, and tiny glass beads under raking side light"
+  },
+  {
+    "id": "spatial_desk_flatlay",
+    "category": "spatial_layout",
+    "seed": 1007,
+    "width": 1024,
+    "height": 1024,
+    "rgba": false,
+    "prompt": "Strictly organized overhead flat-lay on a walnut desk: a silver laptop centered in the top half, a red ceramic mug to the upper left, a black fountain pen resting vertically on a white grid notebook to the lower right, and a small potted succulent in the bottom left corner"
+  },
+  {
+    "id": "spatial_architectural_perspective",
+    "category": "spatial_layout",
+    "seed": 1008,
+    "width": 1024,
+    "height": 1024,
+    "rgba": false,
+    "prompt": "Symmetrical interior architectural photograph of a brutalist concrete library atrium with three staggered skybridges, warm oak bookshelves lining the left wall, floor-to-ceiling glass curtain wall on the right, dramatic midday sunbeams casting geometric shadows across the terrazzo floor"
+  },
+  {
+    "id": "rgba_botanical_sticker",
+    "category": "rgba_transparency",
+    "seed": 1009,
+    "width": 1024,
+    "height": 1024,
+    "rgba": true,
+    "prompt": "Isolated watercolor illustration of a blooming white lotus flower with green lily pad and morning dew drops, clean cutout on a fully transparent alpha background, no drop shadow"
+  },
+  {
+    "id": "rgba_glass_bottle",
+    "category": "rgba_transparency",
+    "seed": 1010,
+    "width": 1024,
+    "height": 1024,
+    "rgba": true,
+    "prompt": "Isolated product render of a frosted emerald glass perfume bottle with a brushed brass cap and translucent refractive edges, clean cutout on a fully transparent alpha background"
+  }
+]
