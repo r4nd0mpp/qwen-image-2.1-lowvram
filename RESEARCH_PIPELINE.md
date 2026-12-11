@@ -39,3 +39,20 @@
 ### Phase 5 — Installable Auto-Config Package & Local Web Demo [DONE]
 - [x] **Package & CLI (`pyproject.toml`, `src/auto_config.py`, `src/cli.py`, `README.md`):** Installable `qwen21` CLI with live hardware auto-detection, 6 Pareto-backed presets (`fast`, `turbo`, `quality`, `hd`, `wide`, `draft`), and OOM token guardrails (`tests/test_auto_config.py`).
 - [x] **Minimal Web Testing UI (`src/web_demo.py`, `qwen21 serve`):** FastAPI single-GPU-locked web demo with preset selector, sample prompts, RGBA checkerboard preview, live VRAM/latency telemetry, and PNG download (`tests/test_web_demo.py`).
+
+### Phase 6 — High-Res Chunked MLP, Hybrid RAM Cache & Group-128 NF4 [DONE]
+- [x] **6A. Token-Chunked SwiGLU MLP:** Chunked `S_cur > 4608` (`chunk=2048`), unlocking `1536 × 1536` and `2048 × 2048` on 4 GB VRAM, plus `torch._int_mm` padding fix for `M <= 16` or `M % 8 != 0`.
+- [x] **6B. Lean Idle Memory:** Per-request model unload + `libc.malloc_trim(0)`, keeping `ram_cache_blocks=0` by default on `<= 16 GiB` hosts (`0.0 MiB` swap).
+- [x] **6C. Group-128 NF4 ConvRot-256 (`src/nf4_arena.py`):** `0.584 ms` Triton NF4→INT8 unpack kernel (`cos=0.999993`), shrinking DiT arena from `6.60 GiB` → `3.35 GiB` (-49.2% I/O) and cutting `1024²` 6-pass denoise to `17.4–18.4 s` at `~1.5 GiB` VRAM.
+
+### Phase 7 — Math Audit & Quality Telemetry [DONE]
+- [x] Verified `Qwen3VLStreamingTextEncoder` next-token accuracy (`" Paris"` at `49.31%` with `H_256` un-rotation) and bit-exact DiT Prefix KV Cache (`max_abs=0.000000`, `cos=1.000000`).
+- [x] Added CFG norm-rescaling (`rescale_phi=0.7`), random seed toggle, and PNG `tEXt` metadata (`docs/PHASE7_QUALITY_AND_SPEED_REPORT.md`).
+
+### Phase 8 — Runtime LoRA, Tiled RGBA VAE Encoder, Img2Img & GGUF Packer [DONE]
+- [x] **8A. Runtime LoRA & Img2Img (`src/lora_loader.py`, `src/vae_encoder.py`):** Generic `diffusers`/Kohya `.safetensors` LoRA loader (`< 150 MiB` VRAM, `cos=0.999994`, zero arena repacking) and exact tiled RGBA VAE encoder (`42.47 dB` PSNR / `0.9939` SSIM round-trip) + FlowMatch Img2Img.
+- [x] **8B. Pure-PyTorch GGUF → NF4 Packer (`src/gguf_packer.py`):** Vectorized `Q4_K`/`Q6_K`/`Q8_0`/`BF16`/`F16`/`F32` GGUF v3 parser packing `4.3 GiB` `Q4_K_M` → `3.35 GiB` ConvRot-256 NF4 arena in `14.14 s`, exposed via `qwen21 pack-gguf`, `--precision gguf_nf4`, and Web Studio.
+
+### Phase 9 — Public Packaging & CUDA 13.4 Verification [DONE]
+- [x] Verified full stack on **Python 3.12 + PyTorch 2.15.0+cu134 + Triton 3.9.0** (`10/10` pytest passing).
+- [x] Added `install.sh`, `qwen21 doctor` (Ampere+ `sm_80+` preflight), `qwen21 setup`, `LICENSE`, `CHANGELOG.md`, and portable paths (`QWEN21_ROOT`).
