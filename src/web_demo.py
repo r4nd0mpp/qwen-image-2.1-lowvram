@@ -6,7 +6,6 @@ Features:
   - Text-to-Image (T2I), Native RGBA, and FlowMatch Image-to-Image (Upload + Strength)
   - Generic Runtime LoRA Loader (auto-scans `models/loras/*.safetensors`)
   - Photographic prompt-builder chips + norm-rescaled CFG + random seed toggle
-  - Persistent history gallery (`outputs/web_demo/history.jsonl`) with Reuse & Img2Img handoff
   - Auto-unload + `libc.malloc_trim(0)` after every request for minimal idle RAM
 """
 
@@ -32,7 +31,6 @@ from src.lora_loader import list_available_loras
 
 DEFAULT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 OUT_DIR = os.path.join(DEFAULT_ROOT, "outputs", "web_demo")
-HISTORY_PATH = os.path.join(OUT_DIR, "history.jsonl")
 _GPU_LOCK = threading.Lock()
 _WARM_DIT = None
 
@@ -126,13 +124,6 @@ HTML_PAGE = """<!doctype html>
   .stats { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; font-size:12px; color:var(--muted); }
   .stat { background:#0c0e12; border:1px solid var(--border); border-radius:6px; padding:4px 8px; }
   .err { color:#ff6b6b; font-size:13px; margin-top:8px; white-space:pre-wrap; }
-  .gallery-wrap { margin-top:16px; }
-  .gallery-title { font-size:13px; color:var(--muted); margin-bottom:8px; display:flex; justify-content:space-between; }
-  .gallery { display:grid; grid-template-columns:repeat(auto-fill, minmax(110px, 1fr)); gap:10px; }
-  .gitem { background:#0c0e12; border:1px solid var(--border); border-radius:8px; overflow:hidden; font-size:11px; }
-  .gitem img { width:100%; height:96px; object-fit:cover; display:block; cursor:pointer; }
-  .gitem .gact { display:flex; gap:4px; padding:4px; }
-  .gitem .gact button { flex:1; font-size:10px; padding:3px 4px; }
 </style>
 </head>
 <body>
@@ -217,10 +208,6 @@ HTML_PAGE = """<!doctype html>
     <div class="card">
       <div id="preview" class="preview"><span style="color:var(--muted);font-size:13px">Output will appear here</span></div>
       <div id="stats" class="stats"></div>
-      <div class="gallery-wrap">
-        <div class="gallery-title"><span>Recent History</span><button class="ghost" type="button" onclick="loadHistory()">Refresh</button></div>
-        <div id="gallery" class="gallery"></div>
-      </div>
     </div>
   </div>
 </div>
@@ -289,37 +276,6 @@ async function loadInfo(){
     lsel.appendChild(o);
   });
 }
-async function loadHistory(){
-  const r = await fetch('/api/history?limit=12');
-  const d = await r.json();
-  const g = document.getElementById('gallery');
-  g.innerHTML = '';
-  (d.items || []).forEach(it => {
-    const div = document.createElement('div');
-    div.className = 'gitem';
-    div.innerHTML = `<img src="/api/images/${it.file}" title="${(it.prompt || '').replace(/"/g,'&quot;')}" onclick="showHistImg('/api/images/${it.file}')" />
-      <div class="gact">
-        <button class="ghost" type="button" onclick='reuseItem(${JSON.stringify(it).replace(/'/g,"&#39;")})'>Reuse</button>
-        <button class="ghost" type="button" onclick="useAsInit('${it.file}')">Edit</button>
-      </div>`;
-    g.appendChild(div);
-  });
-}
-function showHistImg(url){
-  document.getElementById('preview').innerHTML = `<img src="${url}" alt="History image" />`;
-}
-function reuseItem(it){
-  document.getElementById('prompt').value = it.prompt || '';
-  if (it.preset) document.getElementById('preset').value = it.preset;
-  if (it.precision) document.getElementById('precision').value = it.precision;
-  if (it.guidance_scale) {
-    document.getElementById('cfg').value = it.guidance_scale;
-    document.getElementById('cfgVal').textContent = parseFloat(it.guidance_scale).toFixed(1);
-  }
-  if (it.seed) {
-    document.getElementById('seed').value = it.seed;
-  }
-}
 async function runGen(){
   const btn = document.getElementById('go'), err = document.getElementById('err'), prev = document.getElementById('preview'), st = document.getElementById('stats');
   err.textContent = ''; btn.disabled = true; btn.textContent = 'Generating...';
@@ -360,7 +316,6 @@ async function runGen(){
       `VRAM: <b>${d.dit_peak_vram_mb} MiB</b>`,
       `Swap: <b>${d.swap_mb} MiB</b>`
     ].map(x => `<span class="stat">${x}</span>`).join('');
-    loadHistory();
   } catch (e) {
     err.textContent = e.message;
   } finally {
@@ -368,7 +323,6 @@ async function runGen(){
   }
 }
 loadInfo();
-loadHistory();
 </script>
 </body>
 </html>
@@ -402,24 +356,6 @@ def api_info():
         ],
     }
 
-
-@app.get("/api/history")
-def api_history(limit: int = 12):
-    items = []
-    if os.path.exists(HISTORY_PATH):
-        with open(HISTORY_PATH) as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    d = json.loads(line)
-                    if os.path.exists(os.path.join(OUT_DIR, os.path.basename(d.get("file", "")))):
-                        items.append(d)
-                except Exception:
-                    continue
-    items.reverse()
-    return {"items": items[: max(1, min(limit, 50))]}
 
 
 @app.post("/api/generate")
@@ -498,18 +434,6 @@ def api_generate(req: GenerateRequest):
                 pass
 
     res["image_url"] = f"/api/images/{fname}"
-    try:
-        rec = {
-            "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-            "file": fname,
-            "prompt": req.prompt,
-            "negative_prompt": req.negative_prompt,
-            **res,
-        }
-        with open(HISTORY_PATH, "a") as hf:
-            hf.write(json.dumps(rec) + "\n")
-    except Exception:
-        pass
     return res
 
 

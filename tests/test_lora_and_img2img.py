@@ -45,9 +45,10 @@ def test_lora_loader_equivalence():
 
 
 def test_web_history_and_lora_guardrail():
-    r = client.get("/api/history?limit=5")
+    r = client.get("/")
     assert r.status_code == 200
-    assert "items" in r.json()
+    assert "Recent History" not in r.text
+    assert client.get("/api/history?limit=5").status_code == 404
 
     r2 = client.post("/api/generate", json={"prompt": "test", "lora": "nonexistent.safetensors"})
     assert r2.status_code == 400
