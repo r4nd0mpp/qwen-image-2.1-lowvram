@@ -23,7 +23,7 @@ Run the full **16.22-billion-parameter** Qwen-Image-2.1 pipeline (**7.12B DiT + 
 ## Quick Install
 
 ```bash
-git clone <your-repo-url> qwen-image-2.1-lowvram
+git clone https://github.com/r4nd0mpp/qwen-image-2.1-lowvram.git qwen-image-2.1-lowvram
 cd qwen-image-2.1-lowvram
 ./install.sh
 ```

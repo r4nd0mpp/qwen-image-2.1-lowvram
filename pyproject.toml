@@ -31,3 +31,7 @@ qwen21 = "src.cli:main"
 
 [tool.setuptools]
 packages = ["src"]
+
+[project.urls]
+Homepage = "https://github.com/r4nd0mpp/qwen-image-2.1-lowvram"
+Repository = "https://github.com/r4nd0mpp/qwen-image-2.1-lowvram"
