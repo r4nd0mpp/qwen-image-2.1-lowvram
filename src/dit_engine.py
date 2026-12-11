@@ -23,6 +23,7 @@ from src.arena_streamer import StaticArenaStreamer
 from src.convrot_int8 import ConvRotInt8Engine, _dequant_i32_epilogue_kernel, fused_int8_gemm_bf16
 from src.fused_ops import fused_adaln_modulate, fused_rmsnorm_rope_bhsd, fused_swiglu, fused_tanh_residual
 from src.sage_attention import sage_attention_int8
+from src.w4a4_kernel import w4a4_gemm_bf16, quantize_convrot_256_s4
 from src.nf4_arena import NF4Unpacker
 from src.lora_loader import DiTLoRAAdapter
 import triton
@@ -144,7 +145,22 @@ class QwenImage21DiTEngine:
         self.streamer = StaticArenaStreamer(manifest_path, device=device, host_ring_slots=host_ring_slots, ram_cache_blocks=ram_cache_blocks)
         self.resident = self.streamer.load_resident()
         self.convrot = ConvRotInt8Engine(device=device, dtype=self.dtype)
-        self.is_nf4 = self.streamer.manifest.get("quant_format") == "nf4_g128_convrot256"
+        qfmt = self.streamer.manifest.get("quant_format")
+        self.is_nf4 = qfmt in (
+            "nf4_g128_convrot256",
+            "hybrid_attn_nf4_mlp_w4a4_r32_convrot256",
+            "svdquant_hybrid_w4a4_r32_convrot256",
+        )
+        self.is_w4a4_attn = qfmt == "svdquant_w4a4_r32_convrot256"
+        self.is_w4a4_mlp_up = qfmt in (
+            "svdquant_w4a4_r32_convrot256",
+            "hybrid_attn_nf4_mlp_w4a4_r32_convrot256",
+            "svdquant_hybrid_w4a4_r32_convrot256",
+        )
+        self.is_w4a4_mlp_down = qfmt in (
+            "svdquant_w4a4_r32_convrot256",
+            "hybrid_attn_nf4_mlp_w4a4_r32_convrot256",
+        )
         self.nf4 = NF4Unpacker(device=device) if self.is_nf4 else None
         self.lora = DiTLoRAAdapter(lora_path, strength=lora_strength, device=device, dtype=self.dtype) if lora_path else None
         self.rope = QwenImage21Rope(theta=10000, axes_dim=(16, 56, 56), device=device)
@@ -182,6 +198,12 @@ class QwenImage21DiTEngine:
         if self.is_nf4:
             return self.nf4.unpack_to_int8(blk[f"{prefix}.weight_nf4"], blk[f"{prefix}.weight_gscale"])
         return blk[f"{prefix}.weight"], blk[f"{prefix}.weight_scale"]
+
+    def _linear_w4a4(self, x_s4: torch.Tensor, xs: torch.Tensor, x_orig: torch.Tensor, blk: dict, prefix: str) -> torch.Tensor:
+        out = w4a4_gemm_bf16(x_s4, blk[f"{prefix}.weight_s4"], xs, blk[f"{prefix}.weight_s4_scale"])
+        h_low = torch.mm(x_orig, blk[f"{prefix}.svd_v"].t())
+        out.addmm_(h_low, blk[f"{prefix}.svd_u"].t())
+        return out
 
     @torch.inference_mode()
     def forward_step(
@@ -251,10 +273,16 @@ class QwenImage21DiTEngine:
             )
             # Shared ConvRot-256 + dynamic INT8 quant ONCE for Q, K, V
             h_mod_2d = h_mod.view(S_cur, self.hidden_dim)
-            xq, xs = self.convrot.quantize_convrot_256(h_mod_2d)
-            q = _linear_from_quantized(xq, xs, *self._w(blk, "attn.to_q"), self.dtype)
-            k = _linear_from_quantized(xq, xs, *self._w(blk, "attn.to_k"), self.dtype)
-            v = _linear_from_quantized(xq, xs, *self._w(blk, "attn.to_v"), self.dtype)
+            if self.is_w4a4_attn:
+                xq, xs = quantize_convrot_256_s4(h_mod_2d, self.convrot.h16)
+                q = self._linear_w4a4(xq, xs, h_mod_2d, blk, "attn.to_q")
+                k = self._linear_w4a4(xq, xs, h_mod_2d, blk, "attn.to_k")
+                v = self._linear_w4a4(xq, xs, h_mod_2d, blk, "attn.to_v")
+            else:
+                xq, xs = self.convrot.quantize_convrot_256(h_mod_2d)
+                q = _linear_from_quantized(xq, xs, *self._w(blk, "attn.to_q"), self.dtype)
+                k = _linear_from_quantized(xq, xs, *self._w(blk, "attn.to_k"), self.dtype)
+                v = _linear_from_quantized(xq, xs, *self._w(blk, "attn.to_v"), self.dtype)
             if self.lora is not None:
                 self.lora.apply(bidx, "attn.to_q", h_mod_2d, q)
                 self.lora.apply(bidx, "attn.to_k", h_mod_2d, k)
@@ -304,9 +332,14 @@ class QwenImage21DiTEngine:
 
             del q_bh, k_bh, v_bh, q, k, v, xq, xs
             attn_out = attn_out.transpose(1, 2).reshape(S_cur, self.hidden_dim)
-            attn_proj_2d = self.convrot.linear(
-                attn_out, *self._w(blk, "attn.to_out.0")
-            )
+            if self.is_w4a4_attn:
+                xq_o, xs_o = quantize_convrot_256_s4(attn_out, self.convrot.h16)
+                attn_proj_2d = self._linear_w4a4(xq_o, xs_o, attn_out, blk, "attn.to_out.0")
+                del xq_o, xs_o
+            else:
+                attn_proj_2d = self.convrot.linear(
+                    attn_out, *self._w(blk, "attn.to_out.0")
+                )
             if self.lora is not None:
                 self.lora.apply(bidx, "attn.to_out.0", attn_out, attn_proj_2d)
             attn_proj = attn_proj_2d.view(1, S_cur, self.hidden_dim)
@@ -328,48 +361,105 @@ class QwenImage21DiTEngine:
             # unlocking 1536x1536 and 2048x2048 natively on 4 GB VRAM with zero overhead at <=1024x1024).
             h_mod2_2d = h_mod2.view(S_cur, self.hidden_dim)
             if S_cur <= 4608:
-                xq2, xs2 = self.convrot.quantize_convrot_256(h_mod2_2d)
-                g_out = _linear_from_quantized(
-                    xq2, xs2, *self._w(blk, "img_mlp.gate_layer"), self.dtype
-                )
-                p_out = _linear_from_quantized(
-                    xq2, xs2, *self._w(blk, "img_mlp.proj"), self.dtype
-                )
-                if self.lora is not None:
-                    self.lora.apply(bidx, "img_mlp.gate_layer", h_mod2_2d, g_out)
-                    self.lora.apply(bidx, "img_mlp.proj", h_mod2_2d, p_out)
-                if self.lora is None:
-                    xq_m, xs_m = self.convrot.quantize_swiglu_convrot_256(g_out, p_out)
-                    del g_out, p_out
-                    mlp_out_2d = _linear_from_quantized(
-                        xq_m, xs_m, *self._w(blk, "img_mlp.out"), self.dtype
-                    )
+                if self.is_w4a4_mlp_up:
+                    xq2, xs2 = quantize_convrot_256_s4(h_mod2_2d, self.convrot.h16)
+                    g_out = self._linear_w4a4(xq2, xs2, h_mod2_2d, blk, "img_mlp.gate_layer")
+                    p_out = self._linear_w4a4(xq2, xs2, h_mod2_2d, blk, "img_mlp.proj")
+                    del xq2, xs2
+                    if self.lora is not None:
+                        self.lora.apply(bidx, "img_mlp.gate_layer", h_mod2_2d, g_out)
+                        self.lora.apply(bidx, "img_mlp.proj", h_mod2_2d, p_out)
+                    if self.is_w4a4_mlp_down:
+                        mlp_mid = fused_swiglu(g_out, p_out, inplace_gate=True)
+                        del p_out
+                        xq_m, xs_m = quantize_convrot_256_s4(mlp_mid, self.convrot.h16)
+                        h_low_m = torch.mm(mlp_mid, blk["img_mlp.out.svd_v"].t())
+                        if self.lora is None:
+                            del mlp_mid, g_out
+                        mlp_out_2d = w4a4_gemm_bf16(
+                            xq_m, blk["img_mlp.out.weight_s4"], xs_m, blk["img_mlp.out.weight_s4_scale"]
+                        )
+                        del xq_m, xs_m
+                        mlp_out_2d.addmm_(h_low_m, blk["img_mlp.out.svd_u"].t())
+                        del h_low_m
+                        if self.lora is not None:
+                            self.lora.apply(bidx, "img_mlp.out", mlp_mid, mlp_out_2d)
+                            del mlp_mid, g_out
+                    elif self.lora is None:
+                        xq_m, xs_m = self.convrot.quantize_swiglu_convrot_256(g_out, p_out)
+                        del g_out, p_out
+                        mlp_out_2d = _linear_from_quantized(
+                            xq_m, xs_m, *self._w(blk, "img_mlp.out"), self.dtype
+                        )
+                    else:
+                        mlp_mid = fused_swiglu(g_out, p_out, inplace_gate=True)
+                        mlp_out_2d = self.convrot.linear(
+                            mlp_mid, *self._w(blk, "img_mlp.out")
+                        )
+                        self.lora.apply(bidx, "img_mlp.out", mlp_mid, mlp_out_2d)
                 else:
-                    mlp_mid = fused_swiglu(g_out, p_out, inplace_gate=True)
-                    mlp_out_2d = self.convrot.linear(
-                        mlp_mid, *self._w(blk, "img_mlp.out")
-                    )
-                    self.lora.apply(bidx, "img_mlp.out", mlp_mid, mlp_out_2d)
-                mlp_out = mlp_out_2d.view(1, S_cur, self.hidden_dim)
-            else:
-                mlp_out_2d = torch.empty((S_cur, self.hidden_dim), device=self.device, dtype=self.dtype)
-                chunk = 2048
-                for s0 in range(0, S_cur, chunk):
-                    s1 = min(s0 + chunk, S_cur)
-                    xq2, xs2 = self.convrot.quantize_convrot_256(h_mod2_2d[s0:s1])
+                    xq2, xs2 = self.convrot.quantize_convrot_256(h_mod2_2d)
                     g_out = _linear_from_quantized(
                         xq2, xs2, *self._w(blk, "img_mlp.gate_layer"), self.dtype
                     )
                     p_out = _linear_from_quantized(
                         xq2, xs2, *self._w(blk, "img_mlp.proj"), self.dtype
                     )
-                    del xq2, xs2
-                    xq_m, xs_m = self.convrot.quantize_swiglu_convrot_256(g_out, p_out)
-                    del g_out, p_out
-                    mlp_out_2d[s0:s1] = _linear_from_quantized(
-                        xq_m, xs_m, *self._w(blk, "img_mlp.out"), self.dtype
-                    )
-                    del xq_m, xs_m
+                    if self.lora is not None:
+                        self.lora.apply(bidx, "img_mlp.gate_layer", h_mod2_2d, g_out)
+                        self.lora.apply(bidx, "img_mlp.proj", h_mod2_2d, p_out)
+                    if self.lora is None:
+                        xq_m, xs_m = self.convrot.quantize_swiglu_convrot_256(g_out, p_out)
+                        del g_out, p_out
+                        mlp_out_2d = _linear_from_quantized(
+                            xq_m, xs_m, *self._w(blk, "img_mlp.out"), self.dtype
+                        )
+                    else:
+                        mlp_mid = fused_swiglu(g_out, p_out, inplace_gate=True)
+                        mlp_out_2d = self.convrot.linear(
+                            mlp_mid, *self._w(blk, "img_mlp.out")
+                        )
+                        self.lora.apply(bidx, "img_mlp.out", mlp_mid, mlp_out_2d)
+                mlp_out = mlp_out_2d.view(1, S_cur, self.hidden_dim)
+            else:
+                mlp_out_2d = torch.empty((S_cur, self.hidden_dim), device=self.device, dtype=self.dtype)
+                chunk = 2048
+                for s0 in range(0, S_cur, chunk):
+                    s1 = min(s0 + chunk, S_cur)
+                    h_ch = h_mod2_2d[s0:s1]
+                    if self.is_w4a4_mlp_up:
+                        xq2, xs2 = quantize_convrot_256_s4(h_ch, self.convrot.h16)
+                        g_out = self._linear_w4a4(xq2, xs2, h_ch, blk, "img_mlp.gate_layer")
+                        p_out = self._linear_w4a4(xq2, xs2, h_ch, blk, "img_mlp.proj")
+                        del xq2, xs2
+                    else:
+                        xq2, xs2 = self.convrot.quantize_convrot_256(h_ch)
+                        g_out = _linear_from_quantized(
+                            xq2, xs2, *self._w(blk, "img_mlp.gate_layer"), self.dtype
+                        )
+                        p_out = _linear_from_quantized(
+                            xq2, xs2, *self._w(blk, "img_mlp.proj"), self.dtype
+                        )
+                        del xq2, xs2
+                    if self.is_w4a4_mlp_down:
+                        mlp_mid = fused_swiglu(g_out, p_out, inplace_gate=True)
+                        del p_out
+                        xq_m, xs_m = quantize_convrot_256_s4(mlp_mid, self.convrot.h16)
+                        h_low_m = torch.mm(mlp_mid, blk["img_mlp.out.svd_v"].t())
+                        del mlp_mid, g_out
+                        out_ch = w4a4_gemm_bf16(
+                            xq_m, blk["img_mlp.out.weight_s4"], xs_m, blk["img_mlp.out.weight_s4_scale"]
+                        )
+                        out_ch.addmm_(h_low_m, blk["img_mlp.out.svd_u"].t())
+                        mlp_out_2d[s0:s1] = out_ch
+                        del xq_m, xs_m, h_low_m, out_ch
+                    else:
+                        xq_m, xs_m = self.convrot.quantize_swiglu_convrot_256(g_out, p_out)
+                        del g_out, p_out
+                        mlp_out_2d[s0:s1] = _linear_from_quantized(
+                            xq_m, xs_m, *self._w(blk, "img_mlp.out"), self.dtype
+                        )
+                        del xq_m, xs_m
                 mlp_out = mlp_out_2d.view(1, S_cur, self.hidden_dim)
             del h_mod2, h_mod2_2d
             h = fused_tanh_residual(

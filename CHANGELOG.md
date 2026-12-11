@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.5.0] - 2026-12-11
+
+### Performance & Memory (Milestone 3 — Native `sm_86` `W4A4` INT4 Tensor Cores + SVDQuant)
+- **Self-Contained NVRTC `sm_86` `W4A4` INT4 Tensor-Core GEMM (`src/w4a4_kernel.py::w4a4_gemm_bf16`):**
+  - Compiles PTX `mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32` + 3-stage `cp.async` + XOR-swizzled `ldmatrix.x4` + register-fused BF16 epilogue directly to native CUBIN via PyTorch's bundled `libnvrtc.so.13` (cached in `~/.cache/qwen21_cuda/`, **zero `nvcc` or CUTLASS install required**).
+  - Hits **`81.8 TOPS`** on RTX 3050 Laptop (`1.53–1.59×` faster than CUTLASS `torch._int_mm`: `2.21 ms` attn, `6.32 ms` MLP gate/proj, `5.08 ms` MLP out; `126` regs/thread, `0` spills).
+- **Fused ConvRot-256 + RMS-Clipped Signed INT4 Quantization (`src/w4a4_kernel.py::quantize_convrot_256_s4`):**
+  - Exploits orthogonality of regular Hadamard `H_256` (`||x H||_2 == ||x||_2`) to compute per-token RMS scaling + ConvRot-256 rotation + 2-nibble `uint8` packing in one Triton 3.9 kernel (`1.33 ms` for `4128 × 4096`, `cos = 1.000000` vs reference).
+- **Offline Rank-32 SVDQuant Arena Builder (`src/svdquant_arena.py`):**
+  - Decomposes ConvRot-256 weights via GPU `torch.svd_lowrank(q=48, niter=4)` in ~24–34 s, un-rotates `V_r` offline (`V_unrot = V_rot @ H_256^T`) so inference adds `(X @ V^T) @ U^T` directly from BF16 activations, and applies per-row MSE-optimal INT4 clipping.
+  - Supports `--mode hybrid` (default: `W4A4 + SVD32` on `img_mlp.gate_layer`/`proj`, `NF4-g128 -> INT8` on `attn.*` & sparse SwiGLU `img_mlp.out`) and `--mode full` (all 7 layers `W4A4 + SVD32`).
+- **Verified `1024 × 1024` Results (RTX 3050 4 GB, `0.0 MiB` swap, `15/15` tests passing):**
+  - **Hybrid (`--precision w4a4`, default):** **`1.974 s/step` RAM (`-29.6%` vs `v0.2.0`)** / **`2.116 s/step` NVMe** (`13.69 s` 6-pass denoise), **`1,179 MiB` (`1.15 GiB`)** VRAM, **`PSNR = 25.38 dB`**, **`SSIM = 0.9675`**, crisp OCR.
+  - **Full (`--precision w4a4_full`):** **`1.796 s/step` RAM (`-35.9%` vs `v0.2.0`)** / **`2.084 s/step` NVMe** (`12.51 s` 6-pass denoise), **`962–990 MiB` (`0.94–0.97 GiB` sub-1 GiB VRAM!)**, **`SSIM = 0.9273`**.
+
 ## [0.4.0] - 2026-12-11
 
 ### Performance (Milestone 2 — SageAttention-Style INT8-QK FlashAttention)

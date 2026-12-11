@@ -51,7 +51,17 @@ def generate_image(
     cfg = auto_config(preset=preset, width=width, height=height, base_dir=base_dir)
     dit_manifest, te_manifest = ensure_arenas(base_dir)
     actual_precision = "int8"
-    if precision == "nf4":
+    if precision == "w4a4":
+        w4_manifest = os.path.join(base_dir, "models/arena_dit_svdquant_hybrid/dit_blocks_svdquant_hybrid_manifest.json")
+        if os.path.exists(w4_manifest):
+            dit_manifest = w4_manifest
+            actual_precision = "w4a4"
+    elif precision == "w4a4_full":
+        w4_manifest = os.path.join(base_dir, "models/arena_dit_svdquant_w4a4/dit_blocks_svdquant_w4a4_manifest.json")
+        if os.path.exists(w4_manifest):
+            dit_manifest = w4_manifest
+            actual_precision = "w4a4_full"
+    elif precision == "nf4":
         nf4_manifest = os.path.join(base_dir, "models/arena_dit_nf4/dit_blocks_nf4_manifest.json")
         if os.path.exists(nf4_manifest):
             dit_manifest = nf4_manifest

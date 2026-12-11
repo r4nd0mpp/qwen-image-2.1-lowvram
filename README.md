@@ -12,6 +12,7 @@ Run the full **16.22-billion-parameter** Qwen-Image-2.1 pipeline (**7.12B DiT + 
 
 - **Custom CUDA 13.4 / Triton 3.9 Kernels (`sm_80+`):**
   - **SageAttention-Style INT8-QK FlashAttention** (`src/sage_attention.py`, `1.52×` faster attention: `635 ms → 418 ms/step`, `SSIM = 0.9885` vs BF16 FlashAttention-2).
+  - **Native `sm_86` `W4A4` INT4 Tensor Cores + Rank-32 SVDQuant** (`src/w4a4_kernel.py`, `src/svdquant_arena.py`, NVRTC `mma.sync.aligned.m16n8k64.s4` hitting **`81.8 TOPS`** with zero `nvcc` install; Hybrid `SSIM = 0.9675`, `1.97 s/step` RAM / `2.12 s/step` NVMe, Full `962–990 MiB` sub-1 GiB VRAM / `1.80 s/step` RAM).
   - **Hybrid Fused INT8 GEMM + BF16 Epilogue** (`_fused_int8_gemm_bf16_kernel`, bit-exact `max_diff = 0.0`, eliminates the `204 MiB` INT32 MLP scratch buffer).
   - **Fused QK-Norm + 3D RoPE + BHSD Transpose** (`7.94×` speedup, `389 ms → 49 ms/step`, `cos = 0.999996`).
   - **Fused SwiGLU + Hadamard-256 ConvRot** (`1.51×` speedup, bit-exact `cos = 1.000000`, `-196 MiB` VRAM).
@@ -119,7 +120,8 @@ Open `http://127.0.0.1:7860` in your browser. Models unload automatically after 
 | `v0.2.1` | + Fused QK-Norm + 3D RoPE + BHSD | `2.592 s` | `2.478 s` | `1,498 MiB` (`1.46 GiB`) |
 | `v0.2.2` | + Fused SwiGLU + ConvRot-256 | `2.559 s` | `2.453 s` | `1,302 MiB` (`1.27 GiB`) |
 | `v0.3.0` | + Hybrid Fused INT8 GEMM + BF16 Epilogue | `2.498 s` (`-14.2%`) | `2.391 s` (`-14.7%`) | `1,106 MiB` (`1.08 GiB`) |
-| **`v0.4.0`** | **+ SageAttention INT8-QK FlashAttention** | **`2.338 s` (`-19.7%`)** | **`2.232 s` (`-20.4%`)** | **`1,151 MiB` (`1.12 GiB`)** |
+| `v0.4.0` | + SageAttention INT8-QK FlashAttention | `2.338 s` (`-19.7%`) | `2.232 s` (`-20.4%`) | `1,151 MiB` (`1.12 GiB`) |
+| **`v0.5.0`** | **+ Native `W4A4` INT4 Tensor Cores + SVDQuant (Hybrid / Full)** | **`2.116 s` / `2.084 s` (`-28.5%`)** | **`1.974 s` / `1.796 s` (`-35.9%`)** | **`1,179 MiB` / `962 MiB` (`0.94 GiB`)** |
 
 ## Testing
 

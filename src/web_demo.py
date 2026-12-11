@@ -339,10 +339,12 @@ def api_info():
     cfg = auto_config(preset="fast", base_dir=DEFAULT_ROOT)
     nf4_ready = os.path.exists(os.path.join(DEFAULT_ROOT, "models/arena_dit_nf4/dit_blocks_nf4_manifest.json"))
     gguf_ready = os.path.exists(os.path.join(DEFAULT_ROOT, "models/arena_dit_base_nf4/dit_blocks_nf4_manifest.json"))
+    w4a4_ready = os.path.exists(os.path.join(DEFAULT_ROOT, "models/arena_dit_svdquant_hybrid/dit_blocks_svdquant_hybrid_manifest.json"))
     return {
         "config": cfg.to_dict(),
         "nf4_ready": nf4_ready,
         "gguf_ready": gguf_ready,
+        "w4a4_ready": w4a4_ready,
         "loras": list_available_loras(DEFAULT_ROOT),
         "presets": [
             {
@@ -362,7 +364,7 @@ def api_info():
 def api_generate(req: GenerateRequest):
     if not req.prompt.strip():
         raise HTTPException(status_code=400, detail="Prompt cannot be empty.")
-    if req.precision not in ("nf4", "int8", "gguf_nf4"):
+    if req.precision not in ("nf4", "int8", "gguf_nf4", "w4a4", "w4a4_full"):
         raise HTTPException(status_code=400, detail="Precision must be 'nf4', 'int8', or 'gguf_nf4'.")
     try:
         auto_config(preset=req.preset, width=req.width, height=req.height, base_dir=DEFAULT_ROOT)

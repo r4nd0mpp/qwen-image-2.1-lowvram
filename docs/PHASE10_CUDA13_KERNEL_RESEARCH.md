@@ -133,3 +133,23 @@ Measured via `torch.profiler` (`ProfilerActivity.CUDA`) on one full 32-block NF4
 | `v0.2.2` | + Fused SwiGLU + ConvRot-256 | `2.559 s` | `2.453 s` | `1,302 MiB` | `16.59 s` |
 | `v0.3.0` | + Hybrid Fused INT8 GEMM + BF16 Epilogue | `2.498 s` | `2.391 s` | `1,106 MiB` | `15.97 s` |
 | **`v0.4.0`** | **+ SageAttention INT8-QK FlashAttention** | **`2.338 s` (`-19.7%`)** | **`2.232 s` (`-20.4%`)** | **`1,151 MiB` (`1.12 GiB`)** | **`15.33 s`** (`-3.09 s`) |
+
+---
+
+## Milestone 3 (`v0.5.0`): Native `sm_86` `W4A4` INT4 Tensor Cores + Rank-32 SVDQuant
+
+### Architecture & Key Findings
+1. **Zero-`nvcc` NVRTC `mma.sync.aligned.m16n8k64.s4` Kernel (`src/w4a4_kernel.py`):**
+   - Compiled directly from inline CUDA C++ to native `sm_86` CUBIN via PyTorch's bundled `libnvrtc.so.13` and launched via `libcuda.so.1` (cached in `~/.cache/qwen21_cuda/`).
+   - `BM=128, BN=128, BK=128`, 3-stage `cp.async.cg.shared.global` (`48 KB` dynamic smem → 2 CTAs/SM), XOR-swizzled `ldmatrix.x4`, single `__syncthreads()` per stage, `126` regs/thread, `0` spills.
+   - Measured throughput on Qwen-Image-2.1 DiT shapes (`M=4128`):
+     - `attn Q/K/V/O (4096×4096)`: `3.39 ms → 2.21 ms` (`62.7 TOPS`, `1.53×` vs CUTLASS `torch._int_mm`)
+     - `mlp gate/proj (4096×12288)`: `9.90 ms → 6.32 ms` (`65.8 TOPS`, `1.57×`)
+     - `mlp out (12288×4096)`: `8.09 ms → 5.08 ms` (`81.8 TOPS`, `1.59×`)
+2. **MSE-Optimal Clipping + RMS Scaling Beats Group-256 at Zero Compute Cost:**
+   - Inner-loop `g=256` FP32 scaling stalled the Tensor-Core pipe (`41–55 TOPS`), whereas pure INT32 accumulation (`w4a4_pc_s3_bf16`) hit `63–82 TOPS`.
+   - Because ConvRot-256 rotates activations/weights into near-Gaussian distributions, offline per-row MSE clipping + per-token `RMS_CLIP = 3.5` raised per-channel `W4A4 + SVD32` layer cosine from `0.975–0.982` → `0.988–0.991` (matching `g=256` absmax with zero inner-loop FP32 ops).
+3. **Typography OCR Ablation (`Hybrid` vs `Full`):**
+   - **Full `W4A4 + SVD32` (all 7 layers):** `1.796 s/step` RAM / `2.084 s/step` NVMe (`12.51 s` 6-pass denoise), **`962–990 MiB` (sub-1 GiB!)** VRAM, `SSIM = 0.9273`, `PSNR = 20.79 dB` — fast and sub-1 GiB, but sparse asymmetric SwiGLU activations (`img_mlp.out`) and cross-attention projections soften small typography under `tesseract`.
+   - **Hybrid `W4A4 + SVD32` (default — `img_mlp.gate_layer`/`proj` in `W4A4 + SVD32`, `attn.*` & `img_mlp.out` in `NF4-g128 → INT8`):** **`1.974 s/step` RAM (`-29.6%` vs `v0.2.0`)** / **`2.116 s/step` NVMe** (`13.69 s` 6-pass denoise), **`1,179 MiB` (`1.15 GiB`)** VRAM, **`PSNR = 25.38 dB`**, **`SSIM = 0.9675`**, crisp readable typography (`ARCHITECTURAL ACOUSTICS`).
+   - Note: At `1.80–1.97 s/step` GPU compute, Micron 2400 NVMe `O_DIRECT` streaming (`113 MB/blk` at `~1.8 GB/s`) is now the primary wall-clock floor when `ram_cache_blocks=0`.

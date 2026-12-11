@@ -91,3 +91,42 @@ def test_sage_attention_int8_accuracy():
     got = sage_attention_int8(q, k, v)
     cos = F.cosine_similarity(ref.float().flatten(), got.float().flatten(), dim=0).item()
     assert cos > 0.9995, f"SageAttention INT8 cos too low: {cos}"
+
+
+def test_w4a4_gemm_and_convrot_s4():
+    """Verify native sm_86 NVRTC W4A4 INT4 Tensor-Core GEMM & fused ConvRot-256 s4 quantization."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8:
+        return
+    from src.convrot_int8 import build_regular_hadamard
+    from src.w4a4_kernel import w4a4_gemm_bf16, quantize_convrot_256_s4
+
+    M, K, N = 256, 512, 256
+    torch.manual_seed(7)
+    h16 = build_regular_hadamard(16, device="cuda", dtype=torch.bfloat16)
+    h256 = build_regular_hadamard(256, device="cuda", dtype=torch.float32)
+
+    x = torch.randn(M, K, dtype=torch.bfloat16, device="cuda")
+    x_s4, xs = quantize_convrot_256_s4(x, h16, rms_clip=3.5)
+
+    # Unpack s4 -> int8
+    lo = (x_s4 & 0x0F).to(torch.int8)
+    lo = torch.where(lo >= 8, lo - 16, lo)
+    hi = ((x_s4 >> 4) & 0x0F).to(torch.int8)
+    hi = torch.where(hi >= 8, hi - 16, hi)
+    x_unp = torch.stack([lo, hi], dim=-1).view(M, K).float() * xs.unsqueeze(1)
+
+    x_rot_ref = (x.float().view(M, K // 256, 256) @ h256).view(M, K)
+    rms = (x_rot_ref ** 2).mean(dim=1, keepdim=True).sqrt()
+    s_ref = (rms * 3.5 / 7.0).clamp(min=1e-8)
+    x_q_ref = (x_rot_ref / s_ref).round().clamp(-8, 7) * s_ref
+    cos_q = torch.nn.functional.cosine_similarity(x_unp.flatten(), x_q_ref.flatten(), dim=0).item()
+    assert cos_q > 0.9999, f"ConvRot-256 s4 quant mismatch: cos={cos_q}"
+
+    w_i8 = torch.randint(-8, 8, (N, K), dtype=torch.int8, device="cuda")
+    w_s4 = ((w_i8[:, 0::2] & 0x0F).to(torch.uint8) | ((w_i8[:, 1::2] & 0x0F).to(torch.uint8) << 4)).contiguous()
+    ws = (torch.rand(N, device="cuda") * 0.05 + 0.005).float()
+
+    y = w4a4_gemm_bf16(x_s4, w_s4, xs, ws)
+    y_ref = (x_unp @ (w_i8.float() * ws.unsqueeze(1)).T).to(torch.bfloat16)
+    cos_g = torch.nn.functional.cosine_similarity(y.float().flatten(), y_ref.float().flatten(), dim=0).item()
+    assert cos_g > 0.99995, f"W4A4 GEMM mismatch: cos={cos_g}"

@@ -21,7 +21,7 @@
 - **Method:** Per-block INT8 `Q·K^T` quantization with `K`-channel smoothing in a custom Triton 3.9 / CUDA kernel, preserving BF16 `P·V` accuracy and Prefix KV Cache support.
 - **Success Gate:** Step time **`<= 2.10 s`** (`-200 to -250 ms/step`), 10-prompt eval **`SSIM >= 0.98`** vs. BF16 SDPA, **`100%` OCR**, `0.0 MiB` swap.
 
-### Milestone 3 (`v0.5.0`) — Native `sm_86` `W4A4` INT4 Tensor Cores + SVDQuant Residual
+### Milestone 3 (`v0.5.0`) — Native `sm_86` `W4A4` INT4 Tensor Cores + SVDQuant Residual [DONE]
 - **Goal:** Break *below* the `1.26 s` INT8 GEMM silicon floor using Ampere's native `mma.sync.aligned.m16n8k64.s32.s4.s4.s32` (`2×` INT8 throughput).
 - **Method:**
   1. Offline rank-32 SVD decomposition of DiT weights (`W ≈ W_int4 + U·V`, Nunchaku/SVDQuant style) to absorb activation outliers.
