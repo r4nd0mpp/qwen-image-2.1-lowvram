@@ -167,7 +167,7 @@ def query_gpu_telemetry() -> Dict[str, float]:
 
 
 def run_pareto_sweep(prompts_file: str, ref_dir: str, out_root: str, limit: int = 0):
-    base_dir = "/home/srengg/Documents/qwen-image-2.1-research"
+    base_dir = os.environ.get("QWEN21_ROOT", os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
     dit_manifest, te_manifest = ensure_arenas(base_dir)
     tok_dir = os.path.join(base_dir, "models/qwen-image-2.1-base-configs/processor")
     vae_cfg = os.path.join(base_dir, "models/qwen-image-2.1-base-configs/vae/config.json")
@@ -299,7 +299,7 @@ def run_pareto_sweep(prompts_file: str, ref_dir: str, out_root: str, limit: int 
 
 
 def run_soak_test(runs: int = 20, out_path: str = "outputs/pareto/soak_test.json"):
-    base_dir = "/home/srengg/Documents/qwen-image-2.1-research"
+    base_dir = os.environ.get("QWEN21_ROOT", os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
     dit_manifest, te_manifest = ensure_arenas(base_dir)
     tok_dir = os.path.join(base_dir, "models/qwen-image-2.1-base-configs/processor")
 

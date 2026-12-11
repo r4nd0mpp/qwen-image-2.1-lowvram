@@ -127,7 +127,7 @@ def run_high_param_suite(
     ref_dir: str = "outputs/baseline_int8_convrot",
     out_root: str = "outputs/high_params",
 ):
-    base_dir = "/home/srengg/Documents/qwen-image-2.1-research"
+    base_dir = os.environ.get("QWEN21_ROOT", os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
     dit_manifest, te_manifest = ensure_arenas(base_dir)
     tok_dir = os.path.join(base_dir, "models/qwen-image-2.1-base-configs/processor")
     vae_cfg = os.path.join(base_dir, "models/qwen-image-2.1-base-configs/vae/config.json")

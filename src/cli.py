@@ -27,7 +27,7 @@ from src.text_encoder import Qwen3VLStreamingTextEncoder
 from src.vae_decoder import QwenImage21VAEDecoder, tensor_to_pil
 
 
-DEFAULT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+DEFAULT_ROOT = os.environ.get("QWEN21_ROOT", os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 
 def generate_image(
@@ -221,6 +221,17 @@ def main():
     p_info = sub.add_parser("info", help="Show detected hardware, auto-config, and presets")
     p_info.add_argument("--preset", default="quality", choices=list(PRESETS.keys()))
 
+    p_doc = sub.add_parser("doctor", help="Check GPU (sm_80+), CUDA/Triton versions, and model arenas")
+    p_doc.add_argument("--root", default=DEFAULT_ROOT, help="Model/arena workspace root")
+
+    p_setup = sub.add_parser("setup", help="Bootstrap workspace directories and optionally pack/download models")
+    p_setup.add_argument("--root", default=DEFAULT_ROOT, help="Model/arena workspace root")
+    p_setup.add_argument("--gguf", default=None, help="Path to a Qwen-Image-2.1 .gguf file to pack into NF4 arena")
+    p_setup.add_argument("--pack-nf4", action="store_true", help="Pack INT8 ConvRot Turbo safetensors into NF4 arena")
+    p_setup.add_argument("--pack-text-encoder", action="store_true", help="Pack Qwen3-VL-8B text encoder arena")
+    p_setup.add_argument("--hf-repo", default=None, help="Optional Hugging Face repo ID to download into models/hf_download")
+    p_setup.add_argument("--check", action="store_true", help="Only inspect workspace readiness without writing")
+
     p_gen = sub.add_parser("generate", help="Generate an image with auto-configured streaming")
     p_gen.add_argument("prompt", help="Text prompt")
     p_gen.add_argument("-o", "--output", default="output.png", help="Output PNG path")
@@ -276,6 +287,23 @@ def main():
         from src.gguf_packer import pack_gguf_to_nf4_arena
         man = pack_gguf_to_nf4_arena(args.gguf_path, args.out)
         print(json.dumps({"manifest": man}))
+    elif args.cmd == "doctor":
+        from src.setup_models import run_doctor
+        report = run_doctor(args.root)
+        print(json.dumps(report, indent=2))
+        if not report["ok"]:
+            raise SystemExit(1)
+    elif args.cmd == "setup":
+        from src.setup_models import run_setup
+        res = run_setup(
+            base_dir=args.root,
+            gguf_path=args.gguf,
+            pack_nf4=args.pack_nf4,
+            pack_text_encoder=args.pack_text_encoder,
+            hf_repo=args.hf_repo,
+            check_only=args.check,
+        )
+        print(json.dumps(res, indent=2))
     elif args.cmd == "serve":
         from src.web_demo import run_server
         run_server(host=args.host, port=args.port)

@@ -46,7 +46,7 @@ def ensure_arenas(base_dir: str):
 def run_prompts(
     prompts_cfg: list,
     out_dir: str,
-    base_dir: str = "/home/srengg/Documents/qwen-image-2.1-research",
+    base_dir: str = os.environ.get("QWEN21_ROOT", os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))),
     steps: int = 8,
     use_kv_cache: bool = True,
 ):

@@ -451,7 +451,7 @@ def _bench_real_weights():
                     swap = int(line.split()[1]) / 1024.0
         return rss, swap
 
-    manifest = "/home/srengg/Documents/qwen-image-2.1-research/models/arena_dit/dit_blocks_manifest.json"
+    manifest = os.path.join(os.environ.get("QWEN21_ROOT", os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))), "models/arena_dit/dit_blocks_manifest.json")
     engine = QwenImage21DiTEngine(manifest, device="cuda:0", host_ring_slots=4)
     # Synthetic 64-token prompt embedding for end-to-end DiT timing
     enc = torch.randn(1, 64, 4096, device="cuda:0", dtype=torch.bfloat16) * 0.5
