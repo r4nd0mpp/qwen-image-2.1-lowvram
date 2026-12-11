@@ -1,0 +1,49 @@
+# Qwen-Image-2.1 Low-VRAM Research & Engineering Roadmap
+
+**Current Baseline (`v0.2.2`, CUDA 13.4 / PyTorch 2.15 / Triton 3.9, RTX 3050 Laptop 4 GB):**
+- `1024 × 1024` NF4 32-block step: **`2.559 s`** (`79.96 ms/blk`, `96%` NVMe overlap)
+- 6-pass `fast` denoise: **`16.5 s`** | Peak DiT VRAM: **`1,326 MiB` (`1.29 GiB`)** | Swap: **`0.0 MiB`**
+- Silicon floor (`sm_86` INT8 GEMM `1,262 ms` + BF16 FlashAttention-2 `623 ms`): **`1.885 s/step`**
+
+---
+
+## Track A — CUDA 13.4 / Triton 3.9 Kernel Frontier (Breaking the `sm_86` Wall)
+
+### Milestone 1 (`v0.3.0`) — Fused `sm_86` INT8 GEMM + BF16 Epilogue
+- **Goal:** Eliminate the `199.3 ms/step` INT32 VRAM round-trip (`torch._int_mm` → `_dequant_i32_epilogue_kernel`) and the `~200 MiB` INT32 MLP scratch tensor.
+- **Method:**
+  1. Benchmark pure Triton 3.9 `tl.dot(int8, int8, out_dtype=tl.int32)` with register-fused `xs * ws → BF16` epilogue.
+  2. If Triton trails CUTLASS on `[4160, 4096] × [4096, 12288]`, build an optional CUDA 13.4 / CUTLASS C++ extension (`sm_80`/`sm_86`) with automatic fallback to Triton.
+- **Success Gate:** `cos = 1.000000`, step time **`<= 2.35 s`** (`-200 ms/step`), peak DiT VRAM **`<= 1.15 GiB`**, `0.0 MiB` swap.
+
+### Milestone 2 (`v0.4.0`) — INT8 FlashAttention (SageAttention-Style on `sm_86`)
+- **Goal:** Move the `623 ms/step` BF16 attention onto `sm_86` INT8 Tensor Cores (`2×` throughput over BF16).
+- **Method:** Per-block INT8 `Q·K^T` quantization with `K`-channel smoothing in a custom Triton 3.9 / CUDA kernel, preserving BF16 `P·V` accuracy and Prefix KV Cache support.
+- **Success Gate:** Step time **`<= 2.10 s`** (`-200 to -250 ms/step`), 10-prompt eval **`SSIM >= 0.98`** vs. BF16 SDPA, **`100%` OCR**, `0.0 MiB` swap.
+
+### Milestone 3 (`v0.5.0`) — Native `sm_86` `W4A4` INT4 Tensor Cores + SVDQuant Residual
+- **Goal:** Break *below* the `1.26 s` INT8 GEMM silicon floor using Ampere's native `mma.sync.aligned.m16n8k64.s32.s4.s4.s32` (`2×` INT8 throughput).
+- **Method:**
+  1. Offline rank-32 SVD decomposition of DiT weights (`W ≈ W_int4 + U·V`, Nunchaku/SVDQuant style) to absorb activation outliers.
+  2. Custom CUDA 13.4 / CUTLASS `W4A4` INT4 Tensor-Core GEMM + fused BF16 low-rank residual branch.
+- **Success Gate:** Step time **`<= 1.65 s`** (**`~10 s`** 6-pass `1024²` denoise), 10-prompt **`SSIM >= 0.92`**, `100%` OCR, **`<= 1.2 GiB`** VRAM.
+
+---
+
+## Track B — Algorithmic Acceleration (Orthogonal to Kernels)
+
+### Milestone 4 (`v0.6.0`) — Dynamic Residual Caching (TeaCache / First-Block Cache) & Fast Preview Presets
+- **Goal:** Cut redundant DiT block/step evaluations dynamically when residual delta is small, plus add a `768 × 768` / 4-step `draft` preview workflow.
+- **Success Gate:** `1024 × 1024` end-to-end denoise **`<= 9–11 s`**, `768 × 768` preview **`<= 6–7 s`**, `SSIM >= 0.93`.
+
+---
+
+## Track C — Model Capabilities & Public Release Polish
+
+### Milestone 5 (`v0.7.0`) — Non-Turbo Base Schedule + True Vision-Encoder TI2I Editing
+- **Configurable `20–50` step shifted FlowMatch sigma schedule** + CFG norm-rescaling slider for non-Turbo GGUF base checkpoints (`gguf_nf4`).
+- **True Qwen3-VL vision-encoder TI2I (`model.visual.*` + `PROMPT_TEMPLATE_TI2I`)** for semantic instruction-based image editing ("remove object", "change color/material").
+
+### Milestone 6 (`v1.0.0`) — Multi-GPU Validation & Public Release
+- Test & publish verified benchmarks across `sm_80` (A100/RTX 30xx), `sm_86` (RTX 3050–3090), `sm_89` (RTX 40xx), and `sm_120` (RTX 50xx).
+- Automated CI (unit tests + portable path checks) and PyPI / GitHub wheel release.

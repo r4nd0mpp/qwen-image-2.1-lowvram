@@ -105,6 +105,12 @@ Open `http://127.0.0.1:7860` in your browser. Models unload automatically after 
 pytest -q
 ```
 
+## Roadmap & Research Reports
+
+- [ROADMAP.md](ROADMAP.md) — Full CUDA 13.4 / Triton 3.9 kernel & capability roadmap (`v0.2.2` → `v1.0.0`)
+- [docs/PHASE10_CUDA13_KERNEL_RESEARCH.md](docs/PHASE10_CUDA13_KERNEL_RESEARCH.md) — CUDA 13.4 profiler roofline & fused Triton kernel benchmarks
+- [docs/PHASE7_QUALITY_AND_SPEED_REPORT.md](docs/PHASE7_QUALITY_AND_SPEED_REPORT.md) — NF4, GGUF, Img2Img & LoRA evaluation
+
 ## License
 
 Apache-2.0 — see [LICENSE](LICENSE).
