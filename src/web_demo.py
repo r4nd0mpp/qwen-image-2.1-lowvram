@@ -47,8 +47,8 @@ def _trim_host_ram():
 
 class GenerateRequest(BaseModel):
     prompt: str
-    preset: str = "fast"
-    precision: str = "nf4"
+    preset: str = "teacache"
+    precision: str = "w4a4"
     seed: int = -1
     rgba: bool = False
     guidance_scale: float = 1.0
@@ -157,9 +157,11 @@ HTML_PAGE = """<!doctype html>
         <div>
           <label for="precision">Precision</label>
           <select id="precision">
-            <option value="nf4" selected>Turbo NF4 (~21s, 1.5 GiB)</option>
-            <option value="int8">Turbo INT8 (~28-35s, Max Fidelity)</option>
-            <option value="gguf_nf4">GGUF Q4_K_M → NF4 (~21s, 1.5 GiB)</option>
+            <option value="w4a4" selected>W4A4 Hybrid (~10.9s TeaCache, 1.2 GiB)</option>
+            <option value="w4a4_full">W4A4 Full (&lt;1.0 GiB VRAM)</option>
+            <option value="nf4">Turbo NF4 (~14.5s, 1.2 GiB)</option>
+            <option value="int8">Turbo INT8 (Max Fidelity)</option>
+            <option value="gguf_nf4">GGUF Q4_K_M → NF4</option>
           </select>
         </div>
       </div>
@@ -216,10 +218,10 @@ let INIT_B64 = null;
 let INIT_SERVER_FILE = null;
 
 const SAMPLES = {
-  typo: { p: "Minimalist Swiss modernist book cover with bold clean typography reading 'ARCHITECTURAL ACOUSTICS' at top and 'SYMPOSIUM 2026 — ZURICH' at bottom, matte off-white paper texture", preset: "fast", precision: "int8", rgba: false, cfg: 1.0 },
-  rgba: { p: "Detailed botanical illustration of a eucalyptus wreath with watercolor leaves, die-cut sticker style, isolated on a pure transparent background", preset: "fast", precision: "nf4", rgba: true, cfg: 1.0 },
-  wide: { p: "Sunlit Kyoto wooden alleyway at golden hour with warm paper lanterns, wet stone reflections, shallow depth of field, 35mm film photography", preset: "wide", precision: "nf4", rgba: false, cfg: 1.0 },
-  uhd:  { p: "Macro editorial photograph of an open mechanical wristwatch showing brass gears and blued steel screws, dramatic studio lighting", preset: "uhd", precision: "nf4", rgba: false, cfg: 1.0 }
+  typo: { p: "Minimalist Swiss modernist book cover with bold clean typography reading 'ARCHITECTURAL ACOUSTICS' at top and 'SYMPOSIUM 2026 — ZURICH' at bottom, matte off-white paper texture", preset: "teacache", precision: "w4a4", rgba: false, cfg: 1.0 },
+  rgba: { p: "Detailed botanical illustration of a eucalyptus wreath with watercolor leaves, die-cut sticker style, isolated on a pure transparent background", preset: "teacache", precision: "w4a4", rgba: true, cfg: 1.0 },
+  wide: { p: "Sunlit Kyoto wooden alleyway at golden hour with warm paper lanterns, wet stone reflections, shallow depth of field, 35mm film photography", preset: "wide", precision: "w4a4", rgba: false, cfg: 1.0 },
+  uhd:  { p: "Macro editorial photograph of an open mechanical wristwatch showing brass gears and blued steel screws, dramatic studio lighting", preset: "uhd", precision: "w4a4", rgba: false, cfg: 1.0 }
 };
 function setSample(k){
   document.getElementById('prompt').value = SAMPLES[k].p;
@@ -260,13 +262,15 @@ function useAsInit(fname){
 async function loadInfo(){
   const r = await fetch('/api/info'); const d = await r.json();
   const hw = d.config.hardware;
-  document.getElementById('hw').textContent = `${hw.gpu_name} (${hw.vram_total_mb} MiB) · NF4=${d.nf4_ready ? 'ready' : 'off'} · LoRAs=${d.loras.length}`;
+  document.getElementById('hw').textContent = `${hw.gpu_name} (${hw.vram_total_mb} MiB) · W4A4=${d.w4a4_ready ? 'ready' : 'off'} · NF4=${d.nf4_ready ? 'ready' : 'off'} · LoRAs=${d.loras.length}`;
+  const psel = document.getElementById('precision');
+  psel.value = d.w4a4_ready ? 'w4a4' : 'nf4';
   const sel = document.getElementById('preset');
   d.presets.forEach(p => {
     const o = document.createElement('option');
     o.value = p.name;
     o.textContent = `${p.name} — ${p.width}x${p.height}`;
-    if (p.name === 'fast') o.selected = true;
+    if (p.name === 'teacache') o.selected = true;
     sel.appendChild(o);
   });
   const lsel = document.getElementById('lora');

@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.6.1] - 2026-12-11
+
+### Web Studio UI Polish
+- Added **`w4a4`** (W4A4 Hybrid, `~10.9 s` TeaCache, `1.2 GiB`) and **`w4a4_full`** (`< 1.0 GiB` VRAM) to the Web Studio Precision selector in `src/web_demo.py`.
+- Updated Web Studio defaults to **`preset=teacache`** and auto-selected **`precision=w4a4`** when the W4A4 SVDQuant arena is ready, plus updated hardware status badge and quick-fill sample presets.
+
 ## [0.6.0] - 2026-12-11
 
 ### Performance & UX (Milestone 4 — Dynamic TeaCache + `768 × 768` Fast Preview)
