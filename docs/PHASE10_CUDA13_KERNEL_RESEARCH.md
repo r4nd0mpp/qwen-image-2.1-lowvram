@@ -43,3 +43,26 @@ Measured via `torch.profiler` (`ProfilerActivity.CUDA`) on one full 32-block NF4
   1. **Fused QK-Norm + 3D RoPE + BHSD Transpose Triton Kernel** — targets `aten::mul` (`146.6 ms`) + `converting_copy_kernel` (`72.2 ms`) + transpose copies (`~85 ms`) → est. **`~200–250 ms/step`** saved.
   2. **Optimized / Fused `_dequant_i32_epilogue_kernel`** — targets `211.7 ms` (224 calls) via vectorized 128-bit loads/stores and fused residual/bias → est. **`~80–120 ms/step`** saved.
   3. **Fused `AdaLN-Zero + ConvRot-256 + INT8 Quant` Kernel** — eliminates intermediate `[S, 4096]` BF16 write/read before QKV & MLP → est. **`~60–90 ms/step`** saved.
+
+---
+
+## 3. Optimization Implemented: Fused QK-Norm + 3D RoPE + BHSD Transpose (`v0.2.1`)
+
+### Kernel Design (`src/fused_ops.py::fused_rmsnorm_rope_bhsd`)
+- **Problem:** Unfused `rms_norm` + `apply_rotary_emb_complex` + `.transpose(1, 2)` performed 2× FP32↔BF16 round-trips, complex view/multiply, and non-contiguous transpose copies for both Q and K across all 32 blocks (`~600 MB/block` VRAM traffic, `389.3 ms` isolated across 64 calls).
+- **Solution:** Single register-fused Triton 3.9 kernel (`_fused_rmsnorm_rope_bhsd_kernel`) loading `[S, H, D]` BF16 once, computing RMSNorm + complex 3D RoPE in FP32 registers, and writing contiguous `[1, H, S, D]` BF16 directly in FlashAttention-2 layout.
+- **Microbenchmark (64 calls = 1 full 32-block step, `S=4160, H=32, D=128`):**
+  - **Reference:** `389.29 ms` → **Fused:** **`49.01 ms`** (**`7.94×` speedup**, `-340.28 ms/step`)
+  - **Numerical fidelity:** `cosine_similarity = 0.9999962`, `mean_abs = 0.000973` (skipping redundant FP32→BF16→FP32 double-rounding).
+- **Note on `_dequant_i32_epilogue_kernel`:** Microbenchmarking tile sizes `(BM, BN, warps)` on `[4160, 4096]` measured **`183.5 GB/s`** out of the RTX 3050 Laptop's `192 GB/s` GDDR6 peak (**95.6% bandwidth saturation**), confirming it is already memory-bandwidth-optimal.
+
+### End-to-End Before vs. After (`1024 × 1024` NF4, `PyTorch 2.15.0+cu134`, `Triton 3.9.0`)
+
+| Metric | Baseline (`v0.2.0`) | After Fused QK-Norm+RoPE (`v0.2.1`) | Delta |
+|---|---:|---:|---:|
+| **32-block step (NVMe `ram_cache=0`)** | `2.913 s` (`91.03 ms/blk`) | **`2.592 s`** (`80.99 ms/blk`) | **`-321 ms/step` (`11.0%` faster)** |
+| **32-block step (RAM `ram_cache=32`)** | `2.803 s` (`87.61 ms/blk`) | **`2.478 s`** (`77.44 ms/blk`) | **`-325 ms/step` (`11.6%` faster)** |
+| **Non-H2D `aten::copy_` calls / step** | `492` (`~158 ms`) | **`174`** (`~14.4 ms`) | **`-90.9%` copy time** |
+| **`other_cuda` bucket / step** | `526.73 ms` | **`14.67 ms`** | **`-97.2%`** |
+| **End-to-end 6-pass `fast` denoise** | `18.422 s` | **`16.479 s`** | **`-1.943 s` (`10.5%` faster)** |
+| **Peak DiT VRAM / Swap** | `1,517 MiB` / `0.0 MiB` | `1,521 MiB` / `0.0 MiB` | Neutral (`0.0 MiB` swap) |

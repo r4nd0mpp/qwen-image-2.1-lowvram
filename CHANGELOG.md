@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.1] - 2026-12-11
+
+### Performance (CUDA 13.4 / Triton 3.9 Kernel Research)
+- **Fused QK-Norm + 3D RoPE + BHSD Transpose Triton Kernel (`src/fused_ops.py::fused_rmsnorm_rope_bhsd`):**
+  - `7.94×` microbenchmark speedup (`389.3 ms` → `49.0 ms` per 32-block step, `cos = 0.9999962`).
+  - Eliminated 97.2% of `other_cuda` overhead (`526.7 ms` → `14.7 ms`) and 90.9% of non-H2D device copies.
+  - Real end-to-end `1024 × 1024` NF4 speedup: **`2.913 s` → `2.592 s/step`** (`11.0%` faster), dropping 6-pass `fast` denoise from **`18.42 s` → `16.48 s`** (`0.0 MiB` swap, `1,521 MiB` DiT VRAM).
+- Added CUDA 13.4 per-step profiler (`benchmarks/bench_cuda_profile_nf4.py`), roofline/before-after report (`docs/PHASE10_CUDA13_KERNEL_RESEARCH.md`), and kernel accuracy test (`tests/test_fused_kernels.py`).
+
 ## [0.2.0] - 2026-12-11
 
 ### Added

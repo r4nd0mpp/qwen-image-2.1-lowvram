@@ -20,7 +20,7 @@ import torch.nn.functional as F
 
 from src.arena_streamer import StaticArenaStreamer
 from src.convrot_int8 import ConvRotInt8Engine, _dequant_i32_epilogue_kernel
-from src.fused_ops import fused_adaln_modulate, fused_swiglu, fused_tanh_residual
+from src.fused_ops import fused_adaln_modulate, fused_rmsnorm_rope_bhsd, fused_swiglu, fused_tanh_residual
 from src.nf4_arena import NF4Unpacker
 from src.lora_loader import DiTLoRAAdapter
 import triton
@@ -224,6 +224,8 @@ class QwenImage21DiTEngine:
         # Causal mask for text segment during prefill (T2I: single text segment [0:txt_len])
         # Note: torch SDPA supports is_causal=True natively for [0:txt_len] with zero mask memory!
         S_cur = h.shape[1]
+        rot_cos = rot_cur.real.contiguous()
+        rot_sin = rot_cur.imag.contiguous()
 
         for bidx, blk in self.streamer.stream_blocks():
             # --- Attention sublayer ---
@@ -245,20 +247,22 @@ class QwenImage21DiTEngine:
                 self.lora.apply(bidx, "attn.to_k", h_mod_2d, k)
                 self.lora.apply(bidx, "attn.to_v", h_mod_2d, v)
 
-            q = q.view(1, S_cur, self.num_heads, self.head_dim)
-            k = k.view(1, S_cur, self.num_heads, self.head_dim)
-            v = v.view(1, S_cur, self.num_heads, self.head_dim)
-
-            q = rms_norm(q, blk["attn.norm_q.weight"], eps=1e-6, zero_centered=False)
-            k = rms_norm(k, blk["attn.norm_k.weight"], eps=1e-6, zero_centered=False)
-
-            q = apply_rotary_emb_complex(q, rot_cur)
-            k = apply_rotary_emb_complex(k, rot_cur)
-
-            # Transpose to [1, H, S, D] for FlashAttention-2 SDPA
-            q_bh = q.transpose(1, 2)
-            k_bh = k.transpose(1, 2)
-            v_bh = v.transpose(1, 2)
+            # Fused QK-Norm + 3D RoPE + BHSD transpose directly into FlashAttention-2 layout
+            q_bh = fused_rmsnorm_rope_bhsd(
+                q.view(S_cur, self.num_heads, self.head_dim),
+                blk["attn.norm_q.weight"],
+                rot_cos,
+                rot_sin,
+                eps=1e-6,
+            )
+            k_bh = fused_rmsnorm_rope_bhsd(
+                k.view(S_cur, self.num_heads, self.head_dim),
+                blk["attn.norm_k.weight"],
+                rot_cos,
+                rot_sin,
+                eps=1e-6,
+            )
+            v_bh = v.view(1, S_cur, self.num_heads, self.head_dim).transpose(1, 2)
 
             if kv_cache_mode == "extract" and kv_cache is not None:
                 # Cache prefix K, V in [1, H, txt_len, D]

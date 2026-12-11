@@ -173,3 +173,83 @@ def fused_swiglu(gate: torch.Tensor, proj: torch.Tensor, inplace_gate: bool = Tr
     BLOCK = 1024
     _swiglu_kernel[(triton.cdiv(N, BLOCK),)](g_c, p_c, out, N, BLOCK=BLOCK, num_warps=4)
     return out
+
+
+@triton.jit
+def _fused_rmsnorm_rope_bhsd_kernel(
+    x_ptr,          # [S, H, D] bf16 (contiguous)
+    w_ptr,          # [D] bf16/fp32
+    cos_ptr,        # [S, D//2] fp32
+    sin_ptr,        # [S, D//2] fp32
+    out_ptr,        # [H, S, D] bf16 (contiguous)
+    S,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    HALF_D: tl.constexpr,
+    eps: tl.constexpr,
+):
+    pid_s = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    if pid_s >= S:
+        return
+
+    offs_half = tl.arange(0, HALF_D)
+    base_in = (pid_s * H + pid_h) * D
+    x_even = tl.load(x_ptr + base_in + offs_half * 2).to(tl.float32)
+    x_odd = tl.load(x_ptr + base_in + offs_half * 2 + 1).to(tl.float32)
+
+    mean_sq = tl.sum(x_even * x_even + x_odd * x_odd, axis=0) / D
+    rrms = tl.rsqrt(mean_sq + eps)
+
+    w_even = tl.load(w_ptr + offs_half * 2).to(tl.float32)
+    w_odd = tl.load(w_ptr + offs_half * 2 + 1).to(tl.float32)
+
+    re = x_even * rrms * w_even
+    im = x_odd * rrms * w_odd
+
+    c = tl.load(cos_ptr + pid_s * HALF_D + offs_half)
+    s = tl.load(sin_ptr + pid_s * HALF_D + offs_half)
+
+    out_re = (re * c - im * s).to(tl.bfloat16)
+    out_im = (re * s + im * c).to(tl.bfloat16)
+
+    base_out = (pid_h * S + pid_s) * D
+    tl.store(out_ptr + base_out + offs_half * 2, out_re)
+    tl.store(out_ptr + base_out + offs_half * 2 + 1, out_im)
+
+
+def fused_rmsnorm_rope_bhsd(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    freqs_cos: torch.Tensor,
+    freqs_sin: torch.Tensor,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Fused RMSNorm + complex 3D RoPE + BHSD transpose.
+
+    Reads contiguous [1, S, H, D] (or [S, H, D]) BF16 and writes contiguous
+    [1, H, S, D] BF16 directly for FlashAttention-2 SDPA without intermediate
+    FP32 buffers or transpose copies.
+    """
+    if x.ndim == 4:
+        b, s, h, d = x.shape
+        assert b == 1
+        x3 = x.contiguous().view(s, h, d)
+    else:
+        s, h, d = x.shape
+        x3 = x.contiguous()
+    out = torch.empty((1, h, s, d), device=x.device, dtype=x.dtype)
+    _fused_rmsnorm_rope_bhsd_kernel[(s, h)](
+        x3,
+        weight.contiguous(),
+        freqs_cos.contiguous(),
+        freqs_sin.contiguous(),
+        out,
+        s,
+        H=h,
+        D=d,
+        HALF_D=d // 2,
+        eps=eps,
+        num_warps=2,
+    )
+    return out
