@@ -4,7 +4,7 @@ set -euo pipefail
 # One-command installer for qwen-image-21-lowvram (Linux x86_64, NVIDIA Ampere+ sm_80+)
 # Usage:
 #   ./install.sh                  # defaults to CUDA 13.4 (cu134) + .venv
-#   CUDA_TAG=cu128 ./install.sh   # use CUDA 12.8 wheel for older drivers
+#   CUDA_TAG=cu134 ./install.sh   # override CUDA 13 wheel tag if needed
 #   PYTHON_BIN=python3.12 ./install.sh
 
 CUDA_TAG="${CUDA_TAG:-cu134}"

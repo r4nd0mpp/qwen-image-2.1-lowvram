@@ -8,7 +8,7 @@
 - **Tiled RGBA VAE encoder & FlowMatch Img2Img (`src/vae_encoder.py`):** Exact `42.47 dB` PSNR / `0.9939` SSIM round-trip and `--init-image` / `--strength` editing in CLI and Web Studio.
 - **Generic runtime LoRA loader (`src/lora_loader.py`):** Supports `diffusers` and Kohya/ComfyUI `.safetensors` in `models/loras/` with zero arena repacking (`< 150 MiB` VRAM).
 - **Token-chunked SwiGLU MLP:** Unlocks `1536 × 1536` and `2048 × 2048` on 4 GB VRAM.
-- **Public installer & diagnostics:** One-command `install.sh` (CUDA 13.4 default, `CUDA_TAG=cu128` override), `qwen21 doctor` (`sm_80+` preflight), `qwen21 setup`, Apache-2.0 `LICENSE`, and full `README.md`.
+- **Public installer & diagnostics:** One-command `install.sh` (**PyTorch 2.15+cu134** / CUDA 13.4 + Triton 3.9), `qwen21 doctor` (`sm_80+` preflight), `qwen21 setup`, Apache-2.0 `LICENSE`, and full `README.md`.
 
 ### Changed
 - Removed hardcoded local paths across `src/` in favor of relative resolution and `QWEN21_ROOT`.

@@ -18,7 +18,7 @@ Run the full **16.22-billion-parameter** Qwen-Image-2.1 pipeline (**7.12B DiT + 
 - **GPU:** NVIDIA Ampere or newer (`sm_80+`: RTX 30xx, 40xx, 50xx) with **4 GB+ VRAM** (required for `torch._int_mm` INT8 tensor cores)
 - **OS:** Linux `x86_64` (tested on Arch/Ubuntu with NVMe SSD)
 - **RAM:** 16 GB+ system RAM (zero swap enforced by default on `<= 16 GiB` hosts)
-- **Python / CUDA:** Python `3.11+`, PyTorch `2.10+` with CUDA `12.8`–`13.4` (`cu134` default)
+- **Python / CUDA:** Python `3.11+`, PyTorch `2.15+` with **CUDA 13.4 (`cu134`)** and **Triton `3.9+`**
 
 ## Quick Install
 
@@ -27,11 +27,6 @@ git clone https://github.com/r4nd0mpp/qwen-image-2.1-lowvram.git qwen-image-2.1-
 cd qwen-image-2.1-lowvram
 ./install.sh
 ```
-
-> Using an older NVIDIA driver? Override the CUDA wheel tag:
-> ```bash
-> CUDA_TAG=cu128 ./install.sh
-> ```
 
 Or install manually into an existing Python 3.11+ environment with CUDA PyTorch already installed:
 
