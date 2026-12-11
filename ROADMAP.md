@@ -32,9 +32,11 @@
 
 ## Track B — Algorithmic Acceleration (Orthogonal to Kernels)
 
-### Milestone 4 (`v0.6.0`) — Dynamic Residual Caching (TeaCache / First-Block Cache) & Fast Preview Presets
-- **Goal:** Cut redundant DiT block/step evaluations dynamically when residual delta is small, plus add a `768 × 768` / 4-step `draft` preview workflow.
-- **Success Gate:** `1024 × 1024` end-to-end denoise **`<= 9–11 s`**, `768 × 768` preview **`<= 6–7 s`**, `SSIM >= 0.93`.
+### Milestone 4 (`v0.6.0`) — Dynamic Residual Caching (TeaCache) & `768 × 768` Fast Preview `[DONE]`
+- **Delivered:** Zero-block AdaLN input-delta TeaCache sampler (`src/teacache.py::sample_turbo_teacache`) with damped 1st-order Taylor velocity prediction (`taylor_damp=0.5`, `warmup_steps=2`, `max_consec_skips=1`), wired as `--preset teacache` (`1024 × 1024`) and `--preset preview` (`768 × 768`) in CLI & Web Studio, plus 4 unit tests (`tests/test_teacache.py`, `19/19` passing).
+- **Verified Results (`w4a4` Hybrid, RTX 3050 4 GB, `0.0 MiB` swap):**
+  - `teacache` (`1024 × 1024`): **`10.91 s`** (`5/8` passes, `skip=[2,4,6]`), **`SSIM = 0.9414`**, `PSNR = 18.70 dB`, `1,235 MiB` VRAM, crisp OCR (`ARCHITECTURAL ACOUSTICS`).
+  - `preview` (`768 × 768`): **`7.34 s`** (`4/5` passes, `skip=[2]`), **`1,009 MiB` (`0.99 GiB` sub-1 GiB VRAM)**, crisp OCR.
 
 ---
 

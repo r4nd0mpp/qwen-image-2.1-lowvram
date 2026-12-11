@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.6.0] - 2026-12-11
+
+### Performance & UX (Milestone 4 — Dynamic TeaCache + `768 × 768` Fast Preview)
+- **Zero-Block Dynamic TeaCache Sampler (`src/teacache.py::sample_turbo_teacache`):**
+  - Computes the resident-only AdaLN-modulated input `h_mod0` (`~0.3 ms`, `0.0 MB` NVMe I/O) at each step and dynamically skips all 32 NVMe-streamed DiT blocks when cumulative relative L1 delta stays below `teacache_thresh` (strictly preserving warmup steps, final detail/OCR step, and `max_consec_skips=1`).
+  - Uses **damped 1st-order Taylor velocity prediction** (`taylor_damp=0.5`) on skipped steps, eliminating step-1 slope overshoot (`SSIM 0.9414` vs `0.9252` at `0.0` reuse and `0.9112` at `1.0` undamped Taylor).
+- **New Presets (`src/auto_config.py`, `src/cli.py`, `src/web_demo.py`):**
+  - `--preset teacache` (`1024 × 1024`, `w4a4` Hybrid): **`10.91 s`** (`5/8` passes, `-36.0%` vs 8-step `17.05 s`), **`SSIM = 0.9414`**, `PSNR = 18.70 dB`, `1,235 MiB` VRAM, crisp OCR.
+  - `--preset preview` (`768 × 768`, 5-step schedule, `w4a4` Hybrid): **`7.34 s`** (`4/5` passes), **`1,009 MiB` (`0.99 GiB` sub-1 GiB VRAM)**, crisp OCR.
+- **Testing & Documentation:**
+  - Added `tests/test_teacache.py` (4 CPU/CUDA unit tests covering zero-threshold, warmup/final-step invariants, exact linear-velocity Taylor extrapolation, and dynamic delta skipping; **`19/19` tests passing**).
+  - Cleaned and streamlined `README.md` for concise, publication-grade readability.
+
 ## [0.5.0] - 2026-12-11
 
 ### Performance & Memory (Milestone 3 — Native `sm_86` `W4A4` INT4 Tensor Cores + SVDQuant)

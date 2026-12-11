@@ -23,6 +23,7 @@ from src.dit_engine import QwenImage21DiTEngine, SAMPLE_SIGMAS_TURBO
 from src.generate import ensure_arenas, get_rss_swap_mb
 from src.phase4_high_params import sample_cfg
 from src.phase4_pareto import sample_turbo_taylorseer
+from src.teacache import sample_turbo_teacache
 from src.text_encoder import Qwen3VLStreamingTextEncoder
 from src.vae_decoder import QwenImage21VAEDecoder, tensor_to_pil
 
@@ -116,18 +117,8 @@ def generate_image(
         lora_path=lora_path,
         lora_strength=lora_strength,
     )
-    if init_latents is not None:
-        latents, stats = dit.sample_turbo(
-            emb.to("cuda:0", dtype=torch.bfloat16),
-            height=cfg.height,
-            width=cfg.width,
-            seed=seed,
-            sigmas=SAMPLE_SIGMAS_TURBO,
-            use_kv_cache=cfg.use_kv_cache,
-            init_latents=init_latents,
-            strength=strength,
-        )
-    elif guidance_scale > 1.0 and uncond_emb is not None:
+    active_sigmas = cfg.sigmas or list(SAMPLE_SIGMAS_TURBO)
+    if guidance_scale > 1.0 and uncond_emb is not None and init_latents is None:
         latents, stats = sample_cfg(
             dit,
             emb,
@@ -135,8 +126,35 @@ def generate_image(
             height=cfg.height,
             width=cfg.width,
             seed=seed,
-            sigmas=SAMPLE_SIGMAS_TURBO,
+            sigmas=active_sigmas,
             guidance_scale=guidance_scale,
+        )
+    elif cfg.teacache_thresh > 0.0:
+        latents, stats = sample_turbo_teacache(
+            dit,
+            emb,
+            height=cfg.height,
+            width=cfg.width,
+            seed=seed,
+            sigmas=active_sigmas,
+            teacache_thresh=cfg.teacache_thresh,
+            warmup_steps=cfg.teacache_warmup,
+            max_consec_skips=cfg.teacache_max_consec,
+            taylor_damp=cfg.teacache_taylor_damp,
+            use_kv_cache=cfg.use_kv_cache,
+            init_latents=init_latents,
+            strength=strength,
+        )
+    elif init_latents is not None:
+        latents, stats = dit.sample_turbo(
+            emb.to("cuda:0", dtype=torch.bfloat16),
+            height=cfg.height,
+            width=cfg.width,
+            seed=seed,
+            sigmas=active_sigmas,
+            use_kv_cache=cfg.use_kv_cache,
+            init_latents=init_latents,
+            strength=strength,
         )
     elif cfg.skip_steps:
         latents, stats = sample_turbo_taylorseer(
@@ -145,7 +163,7 @@ def generate_image(
             height=cfg.height,
             width=cfg.width,
             seed=seed,
-            sigmas=SAMPLE_SIGMAS_TURBO,
+            sigmas=active_sigmas,
             skip_steps=set(cfg.skip_steps),
         )
     else:
@@ -154,7 +172,7 @@ def generate_image(
             height=cfg.height,
             width=cfg.width,
             seed=seed,
-            sigmas=SAMPLE_SIGMAS_TURBO,
+            sigmas=active_sigmas,
             use_kv_cache=cfg.use_kv_cache,
         )
     latents_cpu = latents.cpu()

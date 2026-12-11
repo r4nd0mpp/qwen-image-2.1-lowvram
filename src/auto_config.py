@@ -36,9 +36,39 @@ class PresetSpec:
     sigmas: List[float]
     skip_steps: Tuple[int, ...]
     est_vram_mb: int
+    teacache_thresh: float = 0.0
+    teacache_warmup: int = 2
+    teacache_max_consec: int = 1
+    teacache_taylor_damp: float = 0.5
 
 
 PRESETS: Dict[str, PresetSpec] = {
+    "preview": PresetSpec(
+        name="preview",
+        description="Fast 768x768 TeaCache preview (4/5 passes, ~7.3s denoise, ~1.0 GiB VRAM)",
+        width=768,
+        height=768,
+        sigmas=[1.0, 0.95418, 0.89508, 0.704534, 0.414568],
+        skip_steps=(),
+        est_vram_mb=1009,
+        teacache_thresh=0.14,
+        teacache_warmup=2,
+        teacache_max_consec=1,
+        teacache_taylor_damp=0.5,
+    ),
+    "teacache": PresetSpec(
+        name="teacache",
+        description="Dynamic TeaCache 1024x1024 (5/8 passes, ~10.9s denoise, 0.9414 SSIM, crisp OCR)",
+        width=1024,
+        height=1024,
+        sigmas=list(SAMPLE_SIGMAS_TURBO),
+        skip_steps=(),
+        est_vram_mb=1235,
+        teacache_thresh=0.35,
+        teacache_warmup=2,
+        teacache_max_consec=1,
+        teacache_taylor_damp=0.5,
+    ),
     "quality": PresetSpec(
         name="quality",
         description="Full 8-step Turbo 1024x1024 reference (highest adherence, <1.93 GiB VRAM)",
@@ -129,6 +159,11 @@ class RuntimeConfig:
     skip_steps: List[int]
     use_kv_cache: bool
     use_prompt_cache: bool
+    sigmas: List[float] = None  # type: ignore[assignment]
+    teacache_thresh: float = 0.0
+    teacache_warmup: int = 2
+    teacache_max_consec: int = 1
+    teacache_taylor_damp: float = 0.5
 
     def to_dict(self) -> Dict:
         d = asdict(self)
@@ -235,4 +270,9 @@ def auto_config(
         skip_steps=list(spec.skip_steps),
         use_kv_cache=True,
         use_prompt_cache=True,
+        sigmas=list(spec.sigmas),
+        teacache_thresh=spec.teacache_thresh,
+        teacache_warmup=spec.teacache_warmup,
+        teacache_max_consec=spec.teacache_max_consec,
+        teacache_taylor_damp=spec.teacache_taylor_damp,
     )

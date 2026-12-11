@@ -153,3 +153,23 @@ Measured via `torch.profiler` (`ProfilerActivity.CUDA`) on one full 32-block NF4
    - **Full `W4A4 + SVD32` (all 7 layers):** `1.796 s/step` RAM / `2.084 s/step` NVMe (`12.51 s` 6-pass denoise), **`962–990 MiB` (sub-1 GiB!)** VRAM, `SSIM = 0.9273`, `PSNR = 20.79 dB` — fast and sub-1 GiB, but sparse asymmetric SwiGLU activations (`img_mlp.out`) and cross-attention projections soften small typography under `tesseract`.
    - **Hybrid `W4A4 + SVD32` (default — `img_mlp.gate_layer`/`proj` in `W4A4 + SVD32`, `attn.*` & `img_mlp.out` in `NF4-g128 → INT8`):** **`1.974 s/step` RAM (`-29.6%` vs `v0.2.0`)** / **`2.116 s/step` NVMe** (`13.69 s` 6-pass denoise), **`1,179 MiB` (`1.15 GiB`)** VRAM, **`PSNR = 25.38 dB`**, **`SSIM = 0.9675`**, crisp readable typography (`ARCHITECTURAL ACOUSTICS`).
    - Note: At `1.80–1.97 s/step` GPU compute, Micron 2400 NVMe `O_DIRECT` streaming (`113 MB/blk` at `~1.8 GB/s`) is now the primary wall-clock floor when `ram_cache_blocks=0`.
+
+
+---
+
+## Milestone 4 (`v0.6.0`): Dynamic TeaCache + `768 × 768` Fast Preview
+
+### Input-Modulated Delta Calibration (`SAMPLE_SIGMAS_TURBO`, `1024 × 1024`, `w4a4` Hybrid)
+Measuring relative L1 change of the resident-only AdaLN-modulated input `h_mod0 = AdaLN(img_in(x_t), t)` (`~0.3 ms`, `0.0 MB` NVMe I/O) across the 8 Turbo steps reveals a clear U-shaped velocity curve:
+- Steps `2–5` (`sigma 0.954 → 0.845`) exhibit small `rel_l1(h_mod0)` (`0.066–0.109`) and small `rel_l1(v)` (`0.047–0.085`).
+- Step `0 → 1` has large velocity shift (`rel_l1(v) = 0.2819`), and late steps `6–7` (`sigma 0.705 → 0.415`) carry high-frequency detail and OCR refinement.
+
+### Damping Ablation (`1024 × 1024`, `5/8` passes `skip=[2, 4, 6]`, `warmup=2, max_consec=1`)
+| `taylor_damp` | Mode | Denoise Time | Peak DiT VRAM | PSNR vs 8-step | SSIM vs 8-step | OCR (`ARCHITECTURAL ACOUSTICS`) |
+| :---: | :--- | :---: | :---: | :---: | :---: | :---: |
+| `0.0` | Direct velocity reuse (`v = prev_v`) | `10.45 s` | `1,234 MiB` | `18.35 dB` | `0.9252` | Exact |
+| **`0.5`** | **Damped 1st-order Taylor (Default)** | **`10.91 s`** | **`1,235 MiB`** | **`18.70 dB`** | **`0.9414`** | **Exact** |
+| `1.0` | Undamped 1st-order Taylor | `10.45 s` | `1,235 MiB` | `17.78 dB` | `0.9112` | Exact |
+
+### `768 × 768` Fast Preview (`--preset preview`)
+- 5-step Turbo sub-schedule `[1.0, 0.95418, 0.89508, 0.704534, 0.414568]` with `teacache_thresh=0.14, warmup_steps=2, max_consec_skips=1, taylor_damp=0.5`: **`4/5` passes**, **`7.34 s` denoise**, **`1,009 MiB` (`0.99 GiB`) VRAM**, crisp OCR.
