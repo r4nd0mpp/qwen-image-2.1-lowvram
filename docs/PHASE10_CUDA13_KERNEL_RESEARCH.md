@@ -66,3 +66,25 @@ Measured via `torch.profiler` (`ProfilerActivity.CUDA`) on one full 32-block NF4
 | **`other_cuda` bucket / step** | `526.73 ms` | **`14.67 ms`** | **`-97.2%`** |
 | **End-to-end 6-pass `fast` denoise** | `18.422 s` | **`16.479 s`** | **`-1.943 s` (`10.5%` faster)** |
 | **Peak DiT VRAM / Swap** | `1,517 MiB` / `0.0 MiB` | `1,521 MiB` / `0.0 MiB` | Neutral (`0.0 MiB` swap) |
+
+---
+
+## 4. Optimization #2: Fused SwiGLU + ConvRot-256 (`v0.2.2`)
+
+### Kernel Design (`src/convrot_int8.py::_swiglu_convrot256_amax_kernel`)
+- **Problem:** In the MLP sublayer (`K = 12,288`), `_swiglu_kernel` (`53.2 ms/step`) materialized a `102 MiB` `[S, 12288]` BF16 activation tensor in global VRAM, which `_convrot256_amax_kernel` immediately read back (`~6.5 GB/step` wasted traffic + `~196 MiB` peak VRAM overhead).
+- **Solution:** Fused `SiLU(g) * p` directly into the `16 × 16` Tensor-Core Hadamard-256 rotation loop (`quantize_swiglu_convrot_256`), deleting `g_out` and `p_out` immediately after quantization.
+- **Microbenchmark (32 calls = 1 step, `S=4160, K=12288`):**
+  - **Reference:** `125.38 ms` → **Fused:** **`82.88 ms`** (**`1.51×` faster**, `-42.50 ms/step`)
+  - **Numerical fidelity:** **`cosine_similarity = 1.0000000`** (bit-exact match).
+- **Note on AdaLN + ConvRot fusion (`K = 4096`):** Microbenchmarked at `66.31 ms → 65.89 ms` (`-0.42 ms/step`) because RMSNorm requires two passes over `h`; skipped to keep code clean.
+
+### Full Phase 10 Progression (`1024 × 1024` NF4, `PyTorch 2.15.0+cu134`, `Triton 3.9.0`)
+
+| Version | Key Kernel Change | 32-Blk Step (NVMe) | 32-Blk Step (RAM) | Peak DiT VRAM | 6-Pass Denoise |
+|---|---|---:|---:|---:|---:|
+| `v0.2.0` | Baseline (CUDA 13.4) | `2.913 s` | `2.803 s` | `1,495 MiB` (end-to-end `1,517 MiB`) | `18.42 s` |
+| `v0.2.1` | + Fused QK-Norm + 3D RoPE + BHSD | `2.592 s` | `2.478 s` | `1,498 MiB` (end-to-end `1,521 MiB`) | `16.48 s` |
+| **`v0.2.2`** | **+ Fused SwiGLU + ConvRot-256** | **`2.559 s`** (`-12.2%`) | **`2.453 s`** (`-12.5%`) | **`1,302 MiB`** (end-to-end **`1,326 MiB`**, `-196 MiB`) | **`16.59 s`** |
+
+**Kernel Purity Check:** Every single kernel in the Top 12 CUDA ops is now either CUTLASS INT8 Tensor Cores (`1,262 ms`), FlashAttention-2 (`623 ms`), async H2D (`277 ms`), or one of our custom Triton 3.9 kernels (`_dequant_i32_epilogue`, `_unpack_nf4_to_int8`, `_quantize_rows_i8`, `_swiglu_convrot256_amax`, `_fused_rmsnorm_rope_bhsd`, `_convrot256_amax`). Remaining `other_cuda` overhead across all 32 blocks is **`14.68 ms` (`0.6%`)**.

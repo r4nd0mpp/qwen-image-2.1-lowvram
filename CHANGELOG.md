@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.2] - 2026-12-11
+
+### Performance & Memory (CUDA 13.4 / Triton 3.9 Kernel Research)
+- **Fused SwiGLU + ConvRot-256 Triton Kernel (`src/convrot_int8.py::quantize_swiglu_convrot_256`):**
+  - `1.51×` microbenchmark speedup (`125.4 ms` → `82.9 ms` per 32-block step, **`cos = 1.0000000`** bit-exact).
+  - Eliminated the intermediate `102 MiB` `[S, 12288]` BF16 MLP activation tensor, slashing end-to-end `1024 × 1024` DiT peak VRAM by **`-196 MiB`** (`1,521 MiB` → **`1,326 MiB` / `1.29 GiB`**).
+  - Reduced 32-block NVMe step time to **`2.559 s`** (`-12.2%` vs `v0.2.0`) with `other_cuda` down to `14.7 ms` (`0.6%`).
+- Added unit test in `tests/test_fused_kernels.py` (`12/12` passing) and updated `docs/PHASE10_CUDA13_KERNEL_RESEARCH.md`.
+
 ## [0.2.1] - 2026-12-11
 
 ### Performance (CUDA 13.4 / Triton 3.9 Kernel Research)

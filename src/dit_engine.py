@@ -326,11 +326,17 @@ class QwenImage21DiTEngine:
                 if self.lora is not None:
                     self.lora.apply(bidx, "img_mlp.gate_layer", h_mod2_2d, g_out)
                     self.lora.apply(bidx, "img_mlp.proj", h_mod2_2d, p_out)
-                mlp_mid = fused_swiglu(g_out, p_out, inplace_gate=True)
-                mlp_out_2d = self.convrot.linear(
-                    mlp_mid, *self._w(blk, "img_mlp.out")
-                )
-                if self.lora is not None:
+                if self.lora is None:
+                    xq_m, xs_m = self.convrot.quantize_swiglu_convrot_256(g_out, p_out)
+                    del g_out, p_out
+                    mlp_out_2d = _linear_from_quantized(
+                        xq_m, xs_m, *self._w(blk, "img_mlp.out"), self.dtype
+                    )
+                else:
+                    mlp_mid = fused_swiglu(g_out, p_out, inplace_gate=True)
+                    mlp_out_2d = self.convrot.linear(
+                        mlp_mid, *self._w(blk, "img_mlp.out")
+                    )
                     self.lora.apply(bidx, "img_mlp.out", mlp_mid, mlp_out_2d)
                 mlp_out = mlp_out_2d.view(1, S_cur, self.hidden_dim)
             else:
@@ -346,12 +352,12 @@ class QwenImage21DiTEngine:
                         xq2, xs2, *self._w(blk, "img_mlp.proj"), self.dtype
                     )
                     del xq2, xs2
-                    mlp_mid = fused_swiglu(g_out, p_out, inplace_gate=True)
-                    del p_out
-                    mlp_out_2d[s0:s1] = self.convrot.linear(
-                        mlp_mid, *self._w(blk, "img_mlp.out")
+                    xq_m, xs_m = self.convrot.quantize_swiglu_convrot_256(g_out, p_out)
+                    del g_out, p_out
+                    mlp_out_2d[s0:s1] = _linear_from_quantized(
+                        xq_m, xs_m, *self._w(blk, "img_mlp.out"), self.dtype
                     )
-                    del mlp_mid, g_out
+                    del xq_m, xs_m
                 mlp_out = mlp_out_2d.view(1, S_cur, self.hidden_dim)
             del h_mod2, h_mod2_2d
             h = fused_tanh_residual(

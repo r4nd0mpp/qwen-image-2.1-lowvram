@@ -103,6 +103,56 @@ def _convrot256_amax_kernel(
     tl.store(row_scale_ptr + row, scale)
 
 
+
+
+@triton.jit
+def _swiglu_convrot256_amax_kernel(
+    g_ptr,
+    p_ptr,
+    h16_ptr,
+    rot_ptr,
+    row_scale_ptr,
+    M,
+    K,
+    stride_gm,
+    stride_gk,
+    stride_pm,
+    stride_pk,
+    stride_rm,
+    stride_rk,
+    NUM_GROUPS: tl.constexpr,
+):
+    """Fused SwiGLU (silu(g) * p) + Regular Hadamard-256 rotation + per-row amax.
+
+    Eliminates materializing the intermediate [M, 12288] BF16 MLP activation tensor
+    in global VRAM before the MLP down-projection.
+    """
+    row = tl.program_id(0)
+    if row >= M:
+        return
+
+    offs_16 = tl.arange(0, 16)
+    h16 = tl.load(h16_ptr + offs_16[:, None] * 16 + offs_16[None, :])
+
+    amax = 0.0
+    g_base = g_ptr + row * stride_gm
+    p_base = p_ptr + row * stride_pm
+    r_base = rot_ptr + row * stride_rm
+
+    for g in range(NUM_GROUPS):
+        k_base = g * 256
+        idx = k_base + offs_16[:, None] * 16 + offs_16[None, :]
+        gv = tl.load(g_base + idx * stride_gk).to(tl.float32)
+        pv = tl.load(p_base + idx * stride_pk).to(tl.float32)
+        tile = (gv * tl.sigmoid(gv) * pv).to(h16.dtype)
+        tmp = tl.dot(h16, tile, out_dtype=tl.float32).to(h16.dtype)
+        rot = tl.dot(tmp, h16, out_dtype=tl.float32)
+        amax = tl.maximum(amax, tl.max(tl.abs(rot)))
+        tl.store(r_base + idx * stride_rk, rot.to(rot_ptr.dtype.element_ty))
+
+    tl.store(row_scale_ptr + row, tl.maximum(amax / 127.0, 1e-8))
+
+
 @triton.jit
 def _quantize_rows_i8_kernel(
     rot_ptr,
@@ -194,6 +244,36 @@ class ConvRotInt8Engine:
             x_c.stride(0), x_c.stride(1),
             rot.stride(0), rot.stride(1),
             NUM_GROUPS=num_groups,
+            num_warps=4,
+        )
+        BLOCK_K = 1024
+        _quantize_rows_i8_kernel[(M, triton.cdiv(K, BLOCK_K))](
+            rot, xs, xq,
+            M, K,
+            rot.stride(0), rot.stride(1),
+            xq.stride(0), xq.stride(1),
+            BLOCK_K=BLOCK_K,
+            num_warps=4,
+        )
+        return xq, xs
+
+
+    def quantize_swiglu_convrot_256(
+        self, g: torch.Tensor, p: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fused SwiGLU(g, p) -> ConvRot-256 -> dynamic per-row INT8 quantization."""
+        M, K = g.shape
+        assert p.shape == (M, K) and K % 256 == 0
+        g2 = g.contiguous()
+        p2 = p.contiguous()
+        rot, xq, xs = self._ensure_scratch(M, K)
+        _swiglu_convrot256_amax_kernel[(M,)](
+            g2, p2, self.h16, rot, xs,
+            M, K,
+            g2.stride(0), g2.stride(1),
+            p2.stride(0), p2.stride(1),
+            rot.stride(0), rot.stride(1),
+            NUM_GROUPS=K // 256,
             num_warps=4,
         )
         BLOCK_K = 1024
