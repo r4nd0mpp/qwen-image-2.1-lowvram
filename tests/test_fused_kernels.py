@@ -51,3 +51,26 @@ def test_fused_swiglu_convrot_256_matches_reference():
         dim=0,
     ).item()
     assert cos > 0.999999, f"cos too low: {cos}"
+
+
+def test_fused_int8_gemm_bf16_bit_exact():
+    if not torch.cuda.is_available():
+        return
+    import triton
+    from src.convrot_int8 import _dequant_i32_epilogue_kernel, fused_int8_gemm_bf16
+
+    torch.manual_seed(2)
+    M, N, K = 256, 512, 256
+    xq = torch.randint(-127, 127, (M, K), device="cuda", dtype=torch.int8)
+    w = torch.randint(-127, 127, (N, K), device="cuda", dtype=torch.int8)
+    xs = torch.randn(M, device="cuda", dtype=torch.float32) * 0.01
+    ws = torch.randn(N, device="cuda", dtype=torch.float32) * 0.01
+
+    c_i32 = torch._int_mm(xq, w.t())
+    ref = torch.empty((M, N), device="cuda", dtype=torch.bfloat16)
+    _dequant_i32_epilogue_kernel[(triton.cdiv(M, 32), triton.cdiv(N, 128))](
+        c_i32, xs, ws, ref, M, N, c_i32.stride(0), c_i32.stride(1), ref.stride(0), ref.stride(1),
+        BLOCK_M=32, BLOCK_N=128, num_warps=4,
+    )
+    got = fused_int8_gemm_bf16(xq, xs, w, ws)
+    assert (ref.float() - got.float()).abs().max().item() == 0.0

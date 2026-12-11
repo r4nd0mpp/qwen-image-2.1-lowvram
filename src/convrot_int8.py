@@ -208,6 +208,97 @@ def _dequant_i32_epilogue_kernel(
     tl.store(y_ptr + offs_m[:, None] * stride_ym + offs_n[None, :] * stride_yn, y.to(y_ptr.dtype.element_ty), mask=mask)
 
 
+
+
+@triton.jit
+def _fused_int8_gemm_bf16_kernel(
+    a_ptr,
+    b_ptr,
+    xs_ptr,
+    ws_ptr,
+    c_ptr,
+    M,
+    N,
+    K,
+    stride_am,
+    stride_ak,
+    stride_bn,
+    stride_bk,
+    stride_cm,
+    stride_cn,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP_SIZE_M: tl.constexpr,
+):
+    """Fused sm_80/sm_86 INT8 Tensor-Core GEMM + FP32 scale -> BF16 epilogue.
+
+    Eliminates writing/reading the full [M, N] INT32 accumulator matrix in global VRAM.
+    Optimal for N >= K (e.g., Q/K/V/Out [M,4096]x[4096,4096] and MLP gate/proj [M,4096]x[12288,4096]).
+    """
+    pid = tl.program_id(axis=0)
+    num_pid_m = tl.cdiv(M, BLOCK_M)
+    num_pid_n = tl.cdiv(N, BLOCK_N)
+    num_pid_in_group = GROUP_SIZE_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_SIZE_M
+    group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
+    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    offs_m = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)) % M
+    offs_n = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)) % N
+    offs_k = tl.arange(0, BLOCK_K)
+
+    a_ptrs = a_ptr + (offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak)
+    b_ptrs = b_ptr + (offs_n[None, :] * stride_bn + offs_k[:, None] * stride_bk)
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.int32)
+    for _ in range(0, tl.cdiv(K, BLOCK_K)):
+        a = tl.load(a_ptrs)
+        b = tl.load(b_ptrs)
+        acc = tl.dot(a, b, acc, out_dtype=tl.int32)
+        a_ptrs += BLOCK_K * stride_ak
+        b_ptrs += BLOCK_K * stride_bk
+
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = (rm[:, None] < M) & (rn[None, :] < N)
+    xs = tl.load(xs_ptr + rm, mask=rm < M, other=0.0)
+    ws = tl.load(ws_ptr + rn, mask=rn < N, other=0.0)
+    out = (acc.to(tl.float32) * xs[:, None] * ws[None, :]).to(tl.bfloat16)
+    tl.store(c_ptr + rm[:, None] * stride_cm + rn[None, :] * stride_cn, out, mask=mask)
+
+
+def fused_int8_gemm_bf16(
+    xq: torch.Tensor,
+    xs: torch.Tensor,
+    w_i8: torch.Tensor,
+    ws: torch.Tensor,
+    out: torch.Tensor = None,
+) -> torch.Tensor:
+    """Run fused INT8 Tensor-Core GEMM + BF16 dequant epilogue with zero INT32 buffer."""
+    M, K = xq.shape
+    N = w_i8.shape[0]
+    y = torch.empty((M, N), device=xq.device, dtype=torch.bfloat16) if out is None else out.view(M, N)
+    BLOCK_M, BLOCK_N, BLOCK_K, GROUP_SIZE_M = 128, 128, 128, 8
+    grid = (triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N),)
+    _fused_int8_gemm_bf16_kernel[grid](
+        xq, w_i8, xs, ws, y,
+        M, N, K,
+        xq.stride(0), xq.stride(1),
+        w_i8.stride(0), w_i8.stride(1),
+        y.stride(0), y.stride(1),
+        BLOCK_M=BLOCK_M,
+        BLOCK_N=BLOCK_N,
+        BLOCK_K=BLOCK_K,
+        GROUP_SIZE_M=GROUP_SIZE_M,
+        num_warps=8,
+        num_stages=3,
+    )
+    return y
+
+
 class ConvRotInt8Engine:
     """Reusable scratch-arena ConvRot INT8 W8A8 Linear engine for sm_86."""
 

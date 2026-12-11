@@ -9,7 +9,7 @@
 
 ## Track A — CUDA 13.4 / Triton 3.9 Kernel Frontier (Breaking the `sm_86` Wall)
 
-### Milestone 1 (`v0.3.0`) — Fused `sm_86` INT8 GEMM + BF16 Epilogue
+### Milestone 1 (`v0.3.0`) — Fused `sm_86` INT8 GEMM + BF16 Epilogue [DONE]
 - **Goal:** Eliminate the `199.3 ms/step` INT32 VRAM round-trip (`torch._int_mm` → `_dequant_i32_epilogue_kernel`) and the `~200 MiB` INT32 MLP scratch tensor.
 - **Method:**
   1. Benchmark pure Triton 3.9 `tl.dot(int8, int8, out_dtype=tl.int32)` with register-fused `xs * ws → BF16` epilogue.

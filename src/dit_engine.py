@@ -19,7 +19,7 @@ import torch
 import torch.nn.functional as F
 
 from src.arena_streamer import StaticArenaStreamer
-from src.convrot_int8 import ConvRotInt8Engine, _dequant_i32_epilogue_kernel
+from src.convrot_int8 import ConvRotInt8Engine, _dequant_i32_epilogue_kernel, fused_int8_gemm_bf16
 from src.fused_ops import fused_adaln_modulate, fused_rmsnorm_rope_bhsd, fused_swiglu, fused_tanh_residual
 from src.nf4_arena import NF4Unpacker
 from src.lora_loader import DiTLoRAAdapter
@@ -38,8 +38,20 @@ def _linear_from_quantized(
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Run TN INT8 GEMM + fused BF16 dequant epilogue reusing pre-rotated/quantized (xq, xs)."""
-    M = xq.shape[0]
+    M, K = xq.shape
     N = w_i8.shape[0]
+    ws = w_scale.reshape(-1)
+    # Hybrid dispatch: Triton fused INT8 GEMM + BF16 epilogue beats CUTLASS + separate
+    # epilogue when N >= K (Q/K/V/Out & MLP gate/proj) and eliminates the [M, N] INT32 buffer.
+    if (
+        out_dtype == torch.bfloat16
+        and N >= K
+        and M >= 64
+        and (K % 128 == 0)
+        and (N % 128 == 0)
+    ):
+        return fused_int8_gemm_bf16(xq, xs, w_i8, ws, out=out)
+
     if M <= 16 or (M % 8 != 0):
         M_pad = max(32, ((M + 15) // 16) * 16)
         pad = M_pad - M
@@ -48,7 +60,6 @@ def _linear_from_quantized(
         c_i32 = torch._int_mm(xq_p, w_i8.t())[:M]
     else:
         c_i32 = torch._int_mm(xq, w_i8.t())
-    ws = w_scale.reshape(-1)
     y = torch.empty((M, N), device=xq.device, dtype=out_dtype) if out is None else out.view(M, N)
     BLOCK_M, BLOCK_N = 32, 128
     grid = (triton.cdiv(M, BLOCK_M), triton.cdiv(N, BLOCK_N))

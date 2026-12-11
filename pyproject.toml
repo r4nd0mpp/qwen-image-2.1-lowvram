@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "qwen-image-21-lowvram"
-version = "0.2.2"
+version = "0.3.0"
 description = "Run the 16.2B Qwen-Image-2.1 stack in <1.5 GiB VRAM on 4 GB NVIDIA GPUs (ConvRot-256 INT8/NF4 Triton + NVMe O_DIRECT + GGUF + Img2Img + LoRA)"
 readme = "README.md"
 license = { text = "Apache-2.0" }

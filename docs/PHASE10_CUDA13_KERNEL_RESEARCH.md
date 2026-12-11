@@ -88,3 +88,23 @@ Measured via `torch.profiler` (`ProfilerActivity.CUDA`) on one full 32-block NF4
 | **`v0.2.2`** | **+ Fused SwiGLU + ConvRot-256** | **`2.559 s`** (`-12.2%`) | **`2.453 s`** (`-12.5%`) | **`1,302 MiB`** (end-to-end **`1,326 MiB`**, `-196 MiB`) | **`16.59 s`** |
 
 **Kernel Purity Check:** Every single kernel in the Top 12 CUDA ops is now either CUTLASS INT8 Tensor Cores (`1,262 ms`), FlashAttention-2 (`623 ms`), async H2D (`277 ms`), or one of our custom Triton 3.9 kernels (`_dequant_i32_epilogue`, `_unpack_nf4_to_int8`, `_quantize_rows_i8`, `_swiglu_convrot256_amax`, `_fused_rmsnorm_rope_bhsd`, `_convrot256_amax`). Remaining `other_cuda` overhead across all 32 blocks is **`14.68 ms` (`0.6%`)**.
+
+---
+
+## 5. Optimization #3: Hybrid Fused `sm_86` INT8 GEMM + BF16 Epilogue (`v0.3.0`, Milestone 1)
+
+### Kernel Design (`src/convrot_int8.py::_fused_int8_gemm_bf16_kernel`)
+- **Problem:** `torch._int_mm` materialized full `[M, N]` `INT32` accumulator matrices (`204 MiB` for `[4160, 12288]` MLP `gate`/`proj`), forcing `_dequant_i32_epilogue_kernel` to read them back (`199.3 ms/step`).
+- **Solution:** Pure Triton 3.9 `tl.dot(int8, int8, out_dtype=tl.int32)` (`BLOCK_M=128, BLOCK_N=128, BLOCK_K=128, GROUP_SIZE_M=8, num_warps=8, num_stages=3`) with register-fused `xs * ws → BF16` epilogue and **hybrid shape dispatch**:
+  - `N >= K` (`Q/K/V/Out` + `MLP gate/proj`, 160/224 calls/step) → **Triton fused** (beats CUTLASS+dequant on `N >= K` and eliminates the `204 MiB` `INT32` buffer).
+  - `N < K` (`MLP down` `[4160, 12288] × [4096, 12288]`, 64/224 calls/step) → `torch._int_mm` (keeps CUTLASS's `256×128` large-K advantage).
+- **Exactness:** **`max_abs_diff = 0.000000`** (bit-exact match to `torch._int_mm + _dequant_i32_epilogue_kernel`, verified in `tests/test_fused_kernels.py`).
+
+### Full Phase 10 Progression (`1024 × 1024` NF4, `PyTorch 2.15.0+cu134`, `Triton 3.9.0`)
+
+| Version | Kernel Milestone | 32-Blk Step (NVMe) | 32-Blk Step (RAM) | Peak DiT VRAM |
+|---|---|---:|---:|---:|
+| `v0.2.0` | Baseline (CUDA 13.4) | `2.913 s` | `2.803 s` | `1,495 MiB` (`1.46 GiB`) |
+| `v0.2.1` | + Fused QK-Norm + 3D RoPE + BHSD | `2.592 s` | `2.478 s` | `1,498 MiB` (`1.46 GiB`) |
+| `v0.2.2` | + Fused SwiGLU + ConvRot-256 | `2.559 s` | `2.453 s` | `1,302 MiB` (`1.27 GiB`) |
+| **`v0.3.0`** | **+ Hybrid Fused INT8 GEMM + BF16 Epilogue** | **`2.498 s` (`-14.2%`)** | **`2.391 s` (`-14.7%`)** | **`1,106 MiB` (`1.08 GiB`, `-389 MiB`)** |

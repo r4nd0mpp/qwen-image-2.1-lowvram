@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.0] - 2026-12-11
+
+### Performance & Memory (Milestone 1 — Fused `sm_86` INT8 GEMM + BF16 Epilogue)
+- **Hybrid Fused Triton 3.9 INT8 GEMM + BF16 Epilogue (`src/convrot_int8.py::fused_int8_gemm_bf16`):**
+  - Dispatches `N >= K` projections (160/224 calls/step: `Q/K/V/Out` + `MLP gate/proj`) through a single Triton 3.9 `tl.dot(int8, int8)` + register-fused `xs * ws -> BF16` kernel, eliminating the `204 MiB` `[4160, 12288]` `INT32` accumulator buffer.
+  - **Bit-exact:** `max_diff = 0.000000` vs. `torch._int_mm + _dequant_i32_epilogue_kernel` (`13/13` tests passing).
+  - **Peak DiT VRAM (`1024 × 1024` NF4):** dropped to **`1,106 MiB` (`1.08 GiB`)** — `-389 MiB` lower than `v0.2.0` (`0.0 MiB` swap).
+  - **32-block step speed:** **`2.498 s` NVMe** (`-14.2%`) / **`2.391 s` RAM** (`-14.7%`).
+
 ## [0.2.2] - 2026-12-11
 
 ### Performance & Memory (CUDA 13.4 / Triton 3.9 Kernel Research)
