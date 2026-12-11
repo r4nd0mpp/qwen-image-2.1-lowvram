@@ -16,7 +16,7 @@
   2. If Triton trails CUTLASS on `[4160, 4096] × [4096, 12288]`, build an optional CUDA 13.4 / CUTLASS C++ extension (`sm_80`/`sm_86`) with automatic fallback to Triton.
 - **Success Gate:** `cos = 1.000000`, step time **`<= 2.35 s`** (`-200 ms/step`), peak DiT VRAM **`<= 1.15 GiB`**, `0.0 MiB` swap.
 
-### Milestone 2 (`v0.4.0`) — INT8 FlashAttention (SageAttention-Style on `sm_86`)
+### Milestone 2 (`v0.4.0`) — INT8 FlashAttention (SageAttention-Style on `sm_86`) [DONE]
 - **Goal:** Move the `623 ms/step` BF16 attention onto `sm_86` INT8 Tensor Cores (`2×` throughput over BF16).
 - **Method:** Per-block INT8 `Q·K^T` quantization with `K`-channel smoothing in a custom Triton 3.9 / CUDA kernel, preserving BF16 `P·V` accuracy and Prefix KV Cache support.
 - **Success Gate:** Step time **`<= 2.10 s`** (`-200 to -250 ms/step`), 10-prompt eval **`SSIM >= 0.98`** vs. BF16 SDPA, **`100%` OCR**, `0.0 MiB` swap.

@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.4.0] - 2026-12-11
+
+### Performance (Milestone 2 — SageAttention-Style INT8-QK FlashAttention)
+- **INT8-QK / BF16-PV FlashAttention (`src/sage_attention.py::sage_attention_int8`):**
+  - Per-token INT8 `Q` quantization + softmax-invariant channel-mean `K`-smoothing + per-64-block INT8 `K` quantization on `sm_86` INT8 Tensor Cores (`1.52×` faster attention: `634.5 ms → 417.7 ms/step`).
+  - **Quality gate passed:** `cos = 0.99993` unit accuracy, **`PSNR = 29.89 dB` / `SSIM = 0.9885`** end-to-end vs. BF16 FlashAttention-2, `100%` OCR.
+  - **Speed:** 32-block NF4 step dropped to **`2.338 s` NVMe (`-19.7%` vs `v0.2.0`)** / **`2.232 s` RAM (`-20.4%`)**; 6-pass `1024 × 1024` denoise dropped to **`15.33 s`** (`1,179 MiB` DiT VRAM, `0.0 MiB` swap).
+  - Supports `QWEN21_ATTN_BACKEND=sage_int8|sdpa` toggle for A/B comparison.
+
 ## [0.3.0] - 2026-12-11
 
 ### Performance & Memory (Milestone 1 — Fused `sm_86` INT8 GEMM + BF16 Epilogue)

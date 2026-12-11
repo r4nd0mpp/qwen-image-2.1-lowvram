@@ -74,3 +74,20 @@ def test_fused_int8_gemm_bf16_bit_exact():
     )
     got = fused_int8_gemm_bf16(xq, xs, w, ws)
     assert (ref.float() - got.float()).abs().max().item() == 0.0
+
+
+def test_sage_attention_int8_accuracy():
+    if not torch.cuda.is_available():
+        return
+    import torch.nn.functional as F
+    from src.sage_attention import sage_attention_int8
+
+    torch.manual_seed(3)
+    q = torch.randn(1, 32, 512, 128, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(1, 32, 576, 128, device="cuda", dtype=torch.bfloat16) + 0.5
+    v = torch.randn(1, 32, 576, 128, device="cuda", dtype=torch.bfloat16)
+
+    ref = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+    got = sage_attention_int8(q, k, v)
+    cos = F.cosine_similarity(ref.float().flatten(), got.float().flatten(), dim=0).item()
+    assert cos > 0.9995, f"SageAttention INT8 cos too low: {cos}"

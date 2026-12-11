@@ -108,3 +108,28 @@ Measured via `torch.profiler` (`ProfilerActivity.CUDA`) on one full 32-block NF4
 | `v0.2.1` | + Fused QK-Norm + 3D RoPE + BHSD | `2.592 s` | `2.478 s` | `1,498 MiB` (`1.46 GiB`) |
 | `v0.2.2` | + Fused SwiGLU + ConvRot-256 | `2.559 s` | `2.453 s` | `1,302 MiB` (`1.27 GiB`) |
 | **`v0.3.0`** | **+ Hybrid Fused INT8 GEMM + BF16 Epilogue** | **`2.498 s` (`-14.2%`)** | **`2.391 s` (`-14.7%`)** | **`1,106 MiB` (`1.08 GiB`, `-389 MiB`)** |
+
+---
+
+## 6. Optimization #4: SageAttention-Style INT8-QK FlashAttention (`v0.4.0`, Milestone 2)
+
+### Kernel Design (`src/sage_attention.py::sage_attention_int8`)
+- **Problem:** BF16 FlashAttention-2 (`634.5 ms/step`, 25% of step time) remained the single largest non-INT8 operation on `sm_86`.
+- **Solution:** Pure Triton 3.9 INT8-QK / BF16-PV FlashAttention (`BLOCK_M=128, BLOCK_N=64, num_warps=4, num_stages=2`) with:
+  - Per-token INT8 quantization for `Q` (`_quant_per_token_i8_kernel`, zero scaling overhead inside the `K/V` loop).
+  - Softmax-invariant channel-mean `K`-smoothing (`K_smooth = K - mean_s(K)`) + per-64-token-block INT8 quantization (`_quant_k_smooth_block_i8_kernel`).
+  - `sm_80`/`sm_86` INT8 Tensor Core `Q @ K^T` (`tl.dot(int8, int8, out_dtype=int32)`) + online FP32 `exp2` softmax + BF16 `P @ V`.
+  - Configurable via `QWEN21_ATTN_BACKEND=sage_int8|sdpa` (default `sage_int8`).
+- **Quality Gate (`1024 × 1024`, seed `1001`, vs. BF16 FlashAttention-2):**
+  - **Unit accuracy:** `cos = 0.9999323`, `mean_abs = 0.00023`.
+  - **End-to-end image fidelity:** **`PSNR = 29.89 dB`, `SSIM = 0.9885`** (exceeds `0.98` gate), **`100%` OCR**.
+
+### Full Phase 10 Progression (`1024 × 1024` NF4, `PyTorch 2.15.0+cu134`, `Triton 3.9.0`)
+
+| Version | Kernel Milestone | 32-Blk Step (NVMe) | 32-Blk Step (RAM) | Peak DiT VRAM | 6-Pass Denoise |
+|---|---|---:|---:|---:|---:|
+| `v0.2.0` | Baseline (CUDA 13.4) | `2.913 s` | `2.803 s` | `1,495 MiB` | `18.42 s` |
+| `v0.2.1` | + Fused QK-Norm + 3D RoPE + BHSD | `2.592 s` | `2.478 s` | `1,498 MiB` | `16.48 s` |
+| `v0.2.2` | + Fused SwiGLU + ConvRot-256 | `2.559 s` | `2.453 s` | `1,302 MiB` | `16.59 s` |
+| `v0.3.0` | + Hybrid Fused INT8 GEMM + BF16 Epilogue | `2.498 s` | `2.391 s` | `1,106 MiB` | `15.97 s` |
+| **`v0.4.0`** | **+ SageAttention INT8-QK FlashAttention** | **`2.338 s` (`-19.7%`)** | **`2.232 s` (`-20.4%`)** | **`1,151 MiB` (`1.12 GiB`)** | **`15.33 s`** (`-3.09 s`) |

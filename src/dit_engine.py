@@ -12,6 +12,7 @@ Architecture matches `QwenImage21Transformer2DModel` (diffusers main, Qwen-Image
 """
 
 import math
+import os
 import time
 from typing import List, Optional, Tuple
 
@@ -21,6 +22,7 @@ import torch.nn.functional as F
 from src.arena_streamer import StaticArenaStreamer
 from src.convrot_int8 import ConvRotInt8Engine, _dequant_i32_epilogue_kernel, fused_int8_gemm_bf16
 from src.fused_ops import fused_adaln_modulate, fused_rmsnorm_rope_bhsd, fused_swiglu, fused_tanh_residual
+from src.sage_attention import sage_attention_int8
 from src.nf4_arena import NF4Unpacker
 from src.lora_loader import DiTLoRAAdapter
 import triton
@@ -275,6 +277,7 @@ class QwenImage21DiTEngine:
             )
             v_bh = v.view(1, S_cur, self.num_heads, self.head_dim).transpose(1, 2)
 
+            use_sage = (os.environ.get("QWEN21_ATTN_BACKEND", "sage_int8") == "sage_int8") and (self.dtype == torch.bfloat16)
             if kv_cache_mode == "extract" and kv_cache is not None:
                 # Cache prefix K, V in [1, H, txt_len, D]
                 kv_cache[bidx] = (k_bh[:, :, :txt_len].clone(), v_bh[:, :, :txt_len].clone())
@@ -283,22 +286,20 @@ class QwenImage21DiTEngine:
                     q_bh[:, :, :txt_len], k_bh[:, :, :txt_len], v_bh[:, :, :txt_len], is_causal=True
                 )
                 # Segment 1: target image (bidirectional over [prefix, target])
-                out_img = F.scaled_dot_product_attention(
-                    q_bh[:, :, txt_len:], k_bh, v_bh, is_causal=False
-                )
+                q_img = q_bh[:, :, txt_len:]
+                out_img = sage_attention_int8(q_img, k_bh, v_bh) if (use_sage and q_img.shape[2] >= 256) else F.scaled_dot_product_attention(q_img, k_bh, v_bh, is_causal=False)
                 attn_out = torch.cat([out_txt, out_img], dim=2)
             elif kv_cache_mode == "cached" and kv_cache is not None:
                 ck, cv = kv_cache[bidx]
                 k_full = torch.cat([ck, k_bh], dim=2)
                 v_full = torch.cat([cv, v_bh], dim=2)
-                attn_out = F.scaled_dot_product_attention(q_bh, k_full, v_full, is_causal=False)
+                attn_out = sage_attention_int8(q_bh, k_full, v_full) if (use_sage and q_bh.shape[2] >= 256) else F.scaled_dot_product_attention(q_bh, k_full, v_full, is_causal=False)
             else:
                 out_txt = F.scaled_dot_product_attention(
                     q_bh[:, :, :txt_len], k_bh[:, :, :txt_len], v_bh[:, :, :txt_len], is_causal=True
                 )
-                out_img = F.scaled_dot_product_attention(
-                    q_bh[:, :, txt_len:], k_bh, v_bh, is_causal=False
-                )
+                q_img = q_bh[:, :, txt_len:]
+                out_img = sage_attention_int8(q_img, k_bh, v_bh) if (use_sage and q_img.shape[2] >= 256) else F.scaled_dot_product_attention(q_img, k_bh, v_bh, is_causal=False)
                 attn_out = torch.cat([out_txt, out_img], dim=2)
 
             del q_bh, k_bh, v_bh, q, k, v, xq, xs
