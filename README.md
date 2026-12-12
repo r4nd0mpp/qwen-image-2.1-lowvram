@@ -18,7 +18,7 @@ Run the full **16.22B Qwen-Image-2.1** stack (`7.12B` DiT + `8.77B` Qwen3-VL tex
 - **Fused Triton 3.9 Kernels**: Fused QK-Norm+3D RoPE, SwiGLU+ConvRot-256, and Hybrid INT8 GEMM+BF16 epilogue.
 - **Dynamic TeaCache & Fast Preview**: Zero-block AdaLN input-delta caching with damped 1st-order Taylor velocity prediction (`10.91 s` at `1024×1024`, `7.34 s` at `768×768`).
 - **3-Tier NVMe `O_DIRECT` Streamer**: Block-wise streaming with 0.0 MiB swap, per-request unload, and `malloc_trim(0)`.
-- **Complete Inference Stack**: T2I, Img2Img, Native 4-Ch RGBA, LoRA, GGUF NF4, `qwen21` CLI, and FastAPI Web Studio.
+- **Complete Inference Stack**: T2I, True Qwen3-VL Vision TI2I (`model.visual.*` + 3D M-RoPE + DeepStack, `1.14 GiB` VRAM), configurable `20–50` step shifted Base schedule + CFG rescale, Native 4-Ch RGBA, LoRA, `qwen21` CLI, and FastAPI Web Studio.
 
 ## Benchmarks
 
@@ -75,6 +75,6 @@ qwen21 serve --host 0.0.0.0 --port 7860
 ## Documentation & License
 
 - [ROADMAP.md](ROADMAP.md) — Engineering milestones and upcoming releases
-- [CHANGELOG.md](CHANGELOG.md) — Full version history through `v0.6.0`
+- [CHANGELOG.md](CHANGELOG.md) — Full version history through `v0.7.0`
 - [docs/PHASE10_CUDA13_KERNEL_RESEARCH.md](docs/PHASE10_CUDA13_KERNEL_RESEARCH.md) — CUDA 13.4, Triton 3.9, and `sm_86` INT4 kernel research notes
 - [LICENSE](LICENSE) — Apache-2.0

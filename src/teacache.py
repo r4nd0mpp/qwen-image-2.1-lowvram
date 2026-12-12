@@ -71,6 +71,8 @@ def sample_turbo_teacache(
         start_idx = max(0, min(num_steps - 1, int(round((1.0 - strength) * num_steps))))
         s0 = sigmas[start_idx]
         x0 = init_latents.to(device=dit.device, dtype=dit.dtype)
+        if x0.ndim == 5:
+            x0 = x0.reshape(1, 64, M_img).transpose(1, 2).contiguous()
         latents = (1.0 - s0) * x0 + s0 * noise
     else:
         latents = noise

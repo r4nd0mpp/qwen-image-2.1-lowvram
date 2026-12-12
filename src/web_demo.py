@@ -60,6 +60,9 @@ class GenerateRequest(BaseModel):
     strength: float = 0.65
     lora: Optional[str] = None
     lora_strength: float = 1.0
+    steps: Optional[int] = None
+    cfg_rescale: float = 0.7
+    ti2i_vision: bool = True
 
 
 HTML_PAGE = """<!doctype html>
@@ -169,7 +172,23 @@ HTML_PAGE = """<!doctype html>
       <div class="row">
         <div>
           <label for="cfg">CFG: <span id="cfgVal">1.0</span></label>
-          <input id="cfg" type="range" min="1.0" max="2.5" step="0.5" value="1.0" oninput="document.getElementById('cfgVal').textContent=parseFloat(this.value).toFixed(1)" style="width:100%" />
+          <input id="cfg" type="range" min="1.0" max="4.0" step="0.5" value="1.0" oninput="document.getElementById('cfgVal').textContent=parseFloat(this.value).toFixed(1)" style="width:100%" />
+        </div>
+        <div>
+          <label for="steps">Steps</label>
+          <select id="steps">
+            <option value="" selected>Auto (Preset)</option>
+            <option value="20">20 (Base Fast)</option>
+            <option value="28">28 (Base Balanced)</option>
+            <option value="40">40 (Base Quality)</option>
+            <option value="50">50 (Base Max)</option>
+          </select>
+        </div>
+      </div>
+      <div class="row">
+        <div>
+          <label for="cfgRescale">CFG Rescale: <span id="cfgRescaleVal">0.70</span></label>
+          <input id="cfgRescale" type="range" min="0.0" max="1.0" step="0.05" value="0.70" oninput="document.getElementById('cfgRescaleVal').textContent=parseFloat(this.value).toFixed(2)" style="width:100%" />
         </div>
         <div>
           <label for="seed">Seed</label>
@@ -187,6 +206,7 @@ HTML_PAGE = """<!doctype html>
         <img id="initThumb" class="img2img-thumb" alt="Ref" />
         <label for="strength" style="margin-top:6px">Edit Strength: <span id="strVal">0.65</span></label>
         <input id="strength" type="range" min="0.20" max="0.95" step="0.05" value="0.65" oninput="document.getElementById('strVal').textContent=parseFloat(this.value).toFixed(2)" style="width:100%" />
+        <label class="check" style="margin-top:6px"><input id="ti2iVision" type="checkbox" checked /> Qwen3-VL Vision TI2I (semantic edit)</label>
       </div>
 
       <div class="row">
@@ -311,7 +331,10 @@ async function runGen(){
         init_image_file: INIT_SERVER_FILE,
         strength: parseFloat(document.getElementById('strength').value) || 0.65,
         lora: document.getElementById('lora').value || null,
-        lora_strength: parseFloat(document.getElementById('loraStr').value) || 1.0
+        lora_strength: parseFloat(document.getElementById('loraStr').value) || 1.0,
+        steps: document.getElementById('steps').value ? parseInt(document.getElementById('steps').value, 10) : null,
+        cfg_rescale: parseFloat(document.getElementById('cfgRescale').value),
+        ti2i_vision: document.getElementById('ti2iVision').checked
       })
     });
     const txt = await r.text();
@@ -451,6 +474,9 @@ def api_generate(req: GenerateRequest):
                 strength=req.strength,
                 lora_path=lora_path,
                 lora_strength=req.lora_strength,
+                steps=req.steps,
+                cfg_rescale=req.cfg_rescale,
+                ti2i_vision=req.ti2i_vision,
             )
             _trim_host_ram()
     except Exception as e:

@@ -1,3 +1,4 @@
+import shutil
 """
 Offline SVDQuant (Rank-32 BF16 Low-Rank Residual + MSE-Clipped W4A4 Signed INT4)
 Arena Converter for Qwen-Image-2.1 DiT.
@@ -162,7 +163,7 @@ def build_svdquant_w4a4_arena(
     res_src = os.path.abspath(os.path.join(in_base, in_man["resident_file"]))
     res_dst = os.path.join(out_dir, in_man["resident_file"])
     if not os.path.exists(res_dst):
-        os.symlink(res_src, res_dst)
+        shutil.copy2(res_src, res_dst)
 
     in_by_name = {it["name"]: it for it in in_layout}
     out_by_name = {it["name"]: it for it in out_layout}

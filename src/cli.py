@@ -23,6 +23,7 @@ from src.dit_engine import QwenImage21DiTEngine, SAMPLE_SIGMAS_TURBO
 from src.generate import ensure_arenas, get_rss_swap_mb
 from src.phase4_high_params import sample_cfg
 from src.phase4_pareto import sample_turbo_taylorseer
+from src.scheduler import build_shifted_sigmas
 from src.teacache import sample_turbo_teacache
 from src.text_encoder import Qwen3VLStreamingTextEncoder
 from src.vae_decoder import QwenImage21VAEDecoder, tensor_to_pil
@@ -48,6 +49,9 @@ def generate_image(
     strength: float = 0.65,
     lora_path: Optional[str] = None,
     lora_strength: float = 1.0,
+    steps: Optional[int] = None,
+    cfg_rescale: float = 0.7,
+    ti2i_vision: bool = True,
 ) -> dict:
     cfg = auto_config(preset=preset, width=width, height=height, base_dir=base_dir)
     dit_manifest, te_manifest = ensure_arenas(base_dir)
@@ -78,7 +82,17 @@ def generate_image(
     te = Qwen3VLStreamingTextEncoder(
         te_manifest, tok_dir, cache_dir=os.path.join(base_dir, "outputs/prompt_cache")
     )
-    emb, te_s, cache_hit = te.encode_prompt(prompt, use_cache=cfg.use_prompt_cache)
+    te_cfg_path = os.path.join(base_dir, "models/qwen-image-2.1-base-configs/text_encoder/config.json")
+    used_ti2i_vision = False
+    if init_image_path and ti2i_vision and os.path.exists(te_cfg_path):
+        from PIL import Image as _PILImage
+        ref_pil = _PILImage.open(init_image_path).convert("RGB")
+        emb, te_s, cache_hit = te.encode_prompt_ti2i(
+            prompt, ref_pil, text_encoder_config_path=te_cfg_path, use_cache=cfg.use_prompt_cache
+        )
+        used_ti2i_vision = True
+    else:
+        emb, te_s, cache_hit = te.encode_prompt(prompt, use_cache=cfg.use_prompt_cache)
     uncond_emb = None
     if guidance_scale > 1.0:
         uncond_emb, te_neg_s, _ = te.encode_prompt(negative_prompt, use_cache=cfg.use_prompt_cache)
@@ -118,7 +132,12 @@ def generate_image(
         lora_path=lora_path,
         lora_strength=lora_strength,
     )
-    active_sigmas = cfg.sigmas or list(SAMPLE_SIGMAS_TURBO)
+    custom_schedule = steps is not None and int(steps) > 0
+    active_sigmas = (
+        build_shifted_sigmas(int(steps), height=cfg.height, width=cfg.width)
+        if custom_schedule
+        else (cfg.sigmas or list(SAMPLE_SIGMAS_TURBO))
+    )
     if guidance_scale > 1.0 and uncond_emb is not None and init_latents is None:
         latents, stats = sample_cfg(
             dit,
@@ -129,8 +148,9 @@ def generate_image(
             seed=seed,
             sigmas=active_sigmas,
             guidance_scale=guidance_scale,
+            rescale_phi=cfg_rescale,
         )
-    elif cfg.teacache_thresh > 0.0:
+    elif cfg.teacache_thresh > 0.0 and not custom_schedule:
         latents, stats = sample_turbo_teacache(
             dit,
             emb,
@@ -157,7 +177,7 @@ def generate_image(
             init_latents=init_latents,
             strength=strength,
         )
-    elif cfg.skip_steps:
+    elif cfg.skip_steps and not custom_schedule:
         latents, stats = sample_turbo_taylorseer(
             dit,
             emb,
@@ -222,6 +242,8 @@ def generate_image(
         "output_path": os.path.abspath(output_path),
         "preset": cfg.preset,
         "precision": actual_precision,
+        "steps": len(active_sigmas),
+        "ti2i_vision": used_ti2i_vision,
         "seed": seed,
         "tier": cfg.tier,
         "ram_cache_blocks": cfg.ram_cache_blocks,
@@ -277,6 +299,9 @@ def main():
     p_gen.add_argument("--strength", type=float, default=0.65, help="Img2Img denoise strength (0.15-1.0)")
     p_gen.add_argument("--lora", default=None, help="Optional .safetensors LoRA adapter path")
     p_gen.add_argument("--lora-strength", type=float, default=1.0, help="LoRA adapter strength")
+    p_gen.add_argument("--steps", type=int, default=None, help="Custom shifted FlowMatch step count (e.g. 20-50 for Base schedule)")
+    p_gen.add_argument("--cfg-rescale", type=float, default=0.7, help="CFG norm-rescaling phi in [0.0, 1.0] (default: 0.7)")
+    p_gen.add_argument("--no-ti2i-vision", action="store_true", help="Disable Qwen3-VL vision encoder during Img2Img")
 
     p_gguf = sub.add_parser("pack-gguf", help="Pack a Qwen-Image-2.1 .gguf checkpoint into 4K NF4 arena")
     p_gguf.add_argument("gguf_path", help="Path to .gguf file")
@@ -310,6 +335,9 @@ def main():
             guidance_scale=args.cfg,
             negative_prompt=args.neg,
             base_dir=args.root,
+            steps=args.steps,
+            cfg_rescale=args.cfg_rescale,
+            ti2i_vision=not args.no_ti2i_vision,
         )
         print(json.dumps(res, indent=2))
     elif args.cmd == "pack-gguf":

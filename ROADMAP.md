@@ -42,9 +42,10 @@
 
 ## Track C — Model Capabilities & Public Release Polish
 
-### Milestone 5 (`v0.7.0`) — Non-Turbo Base Schedule + True Vision-Encoder TI2I Editing
-- **Configurable `20–50` step shifted FlowMatch sigma schedule** + CFG norm-rescaling slider for non-Turbo GGUF base checkpoints (`gguf_nf4`).
-- **True Qwen3-VL vision-encoder TI2I (`model.visual.*` + `PROMPT_TEMPLATE_TI2I`)** for semantic instruction-based image editing ("remove object", "change color/material").
+### Milestone 5 (`v0.7.0`) — Non-Turbo Base Schedule + True Vision-Encoder TI2I Editing `[DONE]`
+- **Configurable `20–50` Step Shifted FlowMatch Schedule (`src/scheduler.py::build_shifted_sigmas`):** Resolution-aware dynamic exponential time-shifting (`base_shift=0.5`, `max_shift=0.9`, `shift_terminal=None`) + CFG norm-rescaling slider (`--steps`, `--cfg-rescale`) wired into CLI and Web Studio.
+- **True Qwen3-VL Vision-Encoder TI2I (`src/vision_encoder.py`, `src/text_encoder.py::encode_prompt_ti2i`):** Pure PIL/PyTorch preprocessor (zero `torchvision`), loads all 351 BF16 `model.visual.*` tensors (`1,163.2 MiB` peak VRAM), extracts `image_embeds` + 3 DeepStack tensors, immediately unloads the vision tower, and streams all 36 ConvRot-INT8 text layers with exact 3D interleaved M-RoPE + DeepStack injection at layers `0, 1, 2`.
+- **Verified End-to-End (`w4a4` Hybrid, RTX 3050 4 GB, `0.0 MiB` swap, `24/24` tests passing):** Vision+text TI2I encode **`11.52 s` cold / `0.002 s` cached** (`1,163.2 MiB` VRAM); `768 × 768` semantic edit denoise **`6.65 s`** (`1,085.8 MiB` DiT VRAM, `0.0 MiB` swap).
 
 ### Milestone 6 (`v1.0.0`) — Multi-GPU Validation & Public Release
 - Test & publish verified benchmarks across `sm_80` (A100/RTX 30xx), `sm_86` (RTX 3050–3090), `sm_89` (RTX 40xx), and `sm_120` (RTX 50xx).

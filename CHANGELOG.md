@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.7.0] - 2026-12-12
+
+### Model Capabilities (Milestone 5 — Shifted Base Schedule + True Qwen3-VL Vision TI2I)
+- **True Qwen3-VL Vision-Encoder TI2I (`src/vision_encoder.py`, `src/text_encoder.py::encode_prompt_ti2i`):**
+  - Pure PIL + PyTorch Qwen3-VL image preprocessor (`preprocess_qwen3vl_image`, zero `torchvision` dependency) with smart `32`-multiple resizing and `[-1, 1]` normalization.
+  - Loads all 351 BF16 `model.visual.*` tensors directly from `qwen3vl_8b_int8_convrot.safetensors` (`1,163.2 MiB` peak VRAM), computes `image_embeds` + 3 DeepStack feature tensors, and immediately frees VRAM before 36-layer text streaming.
+  - Implements exact Qwen3-VL `PROMPT_TEMPLATE_TI2I`, 3D interleaved M-RoPE (`Qwen3VLTextRotaryEmbedding`), and DeepStack injection at text layers `0, 1, 2`, with persistent disk caching (`outputs/prompt_cache/`).
+- **Configurable `20–50` Step Shifted FlowMatch Schedule (`src/scheduler.py::build_shifted_sigmas`):**
+  - Exact resolution-aware dynamic exponential time-shifting (`mu` interpolated from `base_shift=0.5` to `max_shift=0.9`, `shift_terminal=None`) plus CFG norm-rescaling (`--steps`, `--cfg-rescale`) wired into CLI and Web Studio.
+- **Fixes & Tests:**
+  - Fixed 5D `init_latents` flattening in `src/teacache.py` for Img2Img + TeaCache, and changed `src/svdquant_arena.py` to copy `dit_resident_bf16.pt` instead of symlinking.
+  - Added 5 new tests in `tests/test_v070_ti2i_scheduler.py` (**`24/24` tests passing**).
+
 ## [0.6.1] - 2026-12-11
 
 ### Web Studio UI Polish
