@@ -52,6 +52,7 @@ def generate_image(
     steps: Optional[int] = None,
     cfg_rescale: float = 0.7,
     ti2i_vision: bool = True,
+    progress_cb=None,
 ) -> dict:
     cfg = auto_config(preset=preset, width=width, height=height, base_dir=base_dir)
     dit_manifest, te_manifest = ensure_arenas(base_dir)
@@ -79,6 +80,8 @@ def generate_image(
     t_all = time.perf_counter()
 
     # 1. Streaming Text Encoder (with disk cache)
+    if progress_cb is not None:
+        progress_cb('Encoding prompt', 0, 1, 'Qwen3-VL' + (' + Vision TI2I' if init_image_path and ti2i_vision else ''))
     te = Qwen3VLStreamingTextEncoder(
         te_manifest, tok_dir, cache_dir=os.path.join(base_dir, "outputs/prompt_cache")
     )
@@ -149,6 +152,7 @@ def generate_image(
             sigmas=active_sigmas,
             guidance_scale=guidance_scale,
             rescale_phi=cfg_rescale,
+            progress_cb=progress_cb,
         )
     elif cfg.teacache_thresh > 0.0 and not custom_schedule:
         latents, stats = sample_turbo_teacache(
@@ -165,6 +169,7 @@ def generate_image(
             use_kv_cache=cfg.use_kv_cache,
             init_latents=init_latents,
             strength=strength,
+            progress_cb=progress_cb,
         )
     elif init_latents is not None:
         latents, stats = dit.sample_turbo(
@@ -176,6 +181,7 @@ def generate_image(
             use_kv_cache=cfg.use_kv_cache,
             init_latents=init_latents,
             strength=strength,
+            progress_cb=progress_cb,
         )
     elif cfg.skip_steps and not custom_schedule:
         latents, stats = sample_turbo_taylorseer(
@@ -186,6 +192,7 @@ def generate_image(
             seed=seed,
             sigmas=active_sigmas,
             skip_steps=set(cfg.skip_steps),
+            progress_cb=progress_cb,
         )
     else:
         latents, stats = dit.sample_turbo(
@@ -195,6 +202,7 @@ def generate_image(
             seed=seed,
             sigmas=active_sigmas,
             use_kv_cache=cfg.use_kv_cache,
+            progress_cb=progress_cb,
         )
     latents_cpu = latents.cpu()
     del latents
@@ -205,6 +213,8 @@ def generate_image(
     torch.cuda.empty_cache()
 
     # 3. Tiled RGBA VAE Decoder
+    if progress_cb is not None:
+        progress_cb('Decoding VAE', 1, 1, f'{cfg.width}x{cfg.height}')
     vae = QwenImage21VAEDecoder(vae_cfg)
     vae.load_safetensors(vae_st)
     vae = vae.to(device="cuda:0", dtype=torch.bfloat16).eval()

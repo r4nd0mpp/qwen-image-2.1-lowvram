@@ -534,6 +534,8 @@ class QwenImage21DiTEngine:
             latents = (latents.float() + dt * noise_pred.float()).to(self.dtype)
             torch.cuda.synchronize(self.device)
             step_times.append(time.perf_counter() - t0)
+            if progress_cb is not None:
+                progress_cb('Denoising', step_idx + 1, len(active_sigmas), f'step {step_idx + 1}/{len(active_sigmas)}')
 
         total_s = time.perf_counter() - t_start
         peak_vram_mb = torch.cuda.max_memory_allocated(self.device) / 1024**2

@@ -57,6 +57,7 @@ def sample_cfg(
     sigmas: List[float] = SAMPLE_SIGMAS_TURBO,
     guidance_scale: float = 2.5,
     rescale_phi: float = 0.7,
+    progress_cb=None,
 ) -> Tuple[torch.Tensor, Dict]:
     img_h, img_w = height // 16, width // 16
     num_tokens = img_h * img_w
@@ -98,6 +99,8 @@ def sample_cfg(
         latents = (latents.float() + dt * v_guided).to(dit.dtype)
         torch.cuda.synchronize(dit.device)
         step_times.append(time.perf_counter() - t0)
+        if progress_cb is not None:
+            progress_cb('Denoising (CFG)', i + 1, len(sigmas), f'CFG step {i + 1}/{len(sigmas)}')
 
     total_s = time.perf_counter() - t_start
     peak_vram_mb = torch.cuda.max_memory_allocated(dit.device) / 1024**2

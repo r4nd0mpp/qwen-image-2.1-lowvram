@@ -32,6 +32,14 @@ from src.lora_loader import list_available_loras
 DEFAULT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 OUT_DIR = os.path.join(DEFAULT_ROOT, "outputs", "web_demo")
 _GPU_LOCK = threading.Lock()
+_PROGRESS: dict[str, object] = {
+    "active": False,
+    "stage": "Idle",
+    "step": 0,
+    "total_steps": 0,
+    "detail": "",
+    "started_at": 0.0,
+}
 _WARM_DIT = None
 
 app = FastAPI(title="Qwen-Image-2.1-Turbo 4 GB Studio")
@@ -127,6 +135,10 @@ HTML_PAGE = """<!doctype html>
   .stats { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; font-size:12px; color:var(--muted); }
   .stat { background:#0c0e12; border:1px solid var(--border); border-radius:6px; padding:4px 8px; }
   .err { color:#ff6b6b; font-size:13px; margin-top:8px; white-space:pre-wrap; }
+  .prog-wrap { display:none; margin-bottom:10px; }
+  .prog-meta { display:flex; justify-content:space-between; font-size:12px; color:var(--muted); margin-bottom:4px; }
+  .prog-bar { width:100%; height:4px; background:#232836; border-radius:4px; overflow:hidden; }
+  .prog-fill { height:100%; width:0%; background:var(--accent); transition:width 0.25s ease; }
 </style>
 </head>
 <body>
@@ -171,8 +183,8 @@ HTML_PAGE = """<!doctype html>
 
       <div class="row">
         <div>
-          <label for="cfg">CFG: <span id="cfgVal">1.0</span></label>
-          <input id="cfg" type="range" min="1.0" max="4.0" step="0.5" value="1.0" oninput="document.getElementById('cfgVal').textContent=parseFloat(this.value).toFixed(1)" style="width:100%" />
+          <label for="cfg">CFG: <span id="cfgVal">1.0</span> <span style="opacity:.65">(1.0 = Turbo fast)</span></label>
+          <input id="cfg" type="range" min="1.0" max="4.0" step="0.5" value="1.0" autocomplete="off" oninput="document.getElementById('cfgVal').textContent=parseFloat(this.value).toFixed(1)" style="width:100%" />
         </div>
         <div>
           <label for="steps">Steps</label>
@@ -228,6 +240,10 @@ HTML_PAGE = """<!doctype html>
     </div>
 
     <div class="card">
+      <div id="progWrap" class="prog-wrap">
+        <div class="prog-meta"><span id="progText">Starting...</span><span id="progTime">0.0s</span></div>
+        <div class="prog-bar"><div id="progFill" class="prog-fill"></div></div>
+      </div>
       <div id="preview" class="preview"><span style="color:var(--muted);font-size:13px">Output will appear here</span></div>
       <div id="stats" class="stats"></div>
     </div>
@@ -302,6 +318,8 @@ async function loadInfo(){
     if (p.name === 'teacache') o.selected = true;
     sel.appendChild(o);
   });
+  document.getElementById('cfg').value = '1.0';
+  document.getElementById('cfgVal').textContent = '1.0';
   const lsel = document.getElementById('lora');
   d.loras.forEach(name => {
     const o = document.createElement('option');
@@ -311,7 +329,34 @@ async function loadInfo(){
 }
 async function runGen(){
   const btn = document.getElementById('go'), err = document.getElementById('err'), prev = document.getElementById('preview'), st = document.getElementById('stats');
+  const progWrap = document.getElementById('progWrap'), progText = document.getElementById('progText'), progTime = document.getElementById('progTime'), progFill = document.getElementById('progFill');
   err.textContent = ''; btn.disabled = true; btn.textContent = 'Generating...';
+  progWrap.style.display = 'block'; progText.textContent = 'Starting...'; progTime.textContent = '0.0s'; progFill.style.width = '5%';
+  const t0 = performance.now();
+  const pollId = setInterval(async () => {
+    const sec = ((performance.now() - t0) / 1000).toFixed(1);
+    progTime.textContent = `${sec}s`;
+    try {
+      const pr = await fetch('/api/progress');
+      const pd = await pr.json();
+      if (pd.active) {
+        let pct = 10;
+        let msg = pd.stage;
+        if (pd.stage.startsWith('Denoising') && pd.total_steps > 0) {
+          pct = 15 + Math.round((pd.step / pd.total_steps) * 75);
+          msg = `${pd.stage} ${pd.step}/${pd.total_steps}${pd.detail ? ' (' + pd.detail + ')' : ''}`;
+        } else if (pd.stage === 'Decoding VAE') {
+          pct = 93;
+          msg = `Decoding VAE (${pd.detail || ''})`;
+        } else if (pd.detail) {
+          msg = `${pd.stage} (${pd.detail})`;
+        }
+        progText.textContent = msg;
+        progFill.style.width = `${pct}%`;
+        btn.textContent = msg;
+      }
+    } catch (_) {}
+  }, 300);
   const rgba = document.getElementById('rgba').checked;
   const randSeed = document.getElementById('randSeed').checked;
   prev.className = rgba ? 'preview checker' : 'preview';
@@ -355,6 +400,8 @@ async function runGen(){
   } catch (e) {
     err.textContent = e.message;
   } finally {
+    clearInterval(pollId);
+    progWrap.style.display = 'none';
     btn.disabled = false; btn.textContent = 'Generate';
   }
 }
@@ -410,6 +457,19 @@ def api_info():
 
 
 
+@app.get("/api/progress")
+def api_progress():
+    elapsed = (time.perf_counter() - float(_PROGRESS["started_at"])) if _PROGRESS["active"] else 0.0
+    return {
+        "active": bool(_PROGRESS["active"]),
+        "stage": _PROGRESS["stage"],
+        "step": int(_PROGRESS["step"]),
+        "total_steps": int(_PROGRESS["total_steps"]),
+        "detail": _PROGRESS["detail"],
+        "elapsed_s": round(elapsed, 1),
+    }
+
+
 @app.post("/api/generate")
 def api_generate(req: GenerateRequest):
     if not req.prompt.strip():
@@ -455,8 +515,15 @@ def api_generate(req: GenerateRequest):
     fname = f"{int(time.time())}_{uuid.uuid4().hex[:6]}.png"
     out_path = os.path.join(OUT_DIR, fname)
 
+    def _on_progress(stage: str, step: int, total_steps: int, detail: str = ""):
+        _PROGRESS["stage"] = stage
+        _PROGRESS["step"] = step
+        _PROGRESS["total_steps"] = total_steps
+        _PROGRESS["detail"] = detail
+
     try:
         with _GPU_LOCK:
+            _PROGRESS.update({"active": True, "stage": "Starting", "step": 0, "total_steps": 0, "detail": "", "started_at": time.perf_counter()})
             res = generate_image(
                 prompt=req.prompt,
                 output_path=out_path,
@@ -477,11 +544,13 @@ def api_generate(req: GenerateRequest):
                 steps=req.steps,
                 cfg_rescale=req.cfg_rescale,
                 ti2i_vision=req.ti2i_vision,
+                progress_cb=_on_progress,
             )
             _trim_host_ram()
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}")
     finally:
+        _PROGRESS.update({"active": False, "stage": "Idle", "step": 0, "total_steps": 0, "detail": ""})
         if tmp_init and os.path.exists(tmp_init):
             try:
                 os.unlink(tmp_init)

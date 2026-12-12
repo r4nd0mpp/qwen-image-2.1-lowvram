@@ -48,6 +48,7 @@ def sample_turbo_teacache(
     use_kv_cache: bool = True,
     init_latents: Optional[torch.Tensor] = None,
     strength: float = 0.7,
+    progress_cb=None,
 ) -> Tuple[torch.Tensor, dict]:
     """
     FlowMatch Euler Turbo sampler with dynamic TeaCache step skipping.
@@ -152,6 +153,9 @@ def sample_turbo_teacache(
         if is_cuda:
             torch.cuda.synchronize(dit.device)
         step_times.append(time.perf_counter() - t_step)
+        if progress_cb is not None:
+            tag = 'TeaCache skip' if can_skip else f'pass {dit_passes}'
+            progress_cb('Denoising', i - start_idx + 1, num_steps - start_idx, tag)
 
     total_time = time.perf_counter() - t_total
     peak_vram_mib = (torch.cuda.max_memory_allocated(dit.device) / (1024**2)) if is_cuda else 0.0

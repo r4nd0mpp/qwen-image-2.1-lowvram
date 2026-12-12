@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.7.1] - 2026-12-12
+
+### Web Studio Live Progress & CFG Reset Fix
+- Added live stage & step progress reporting (`GET /api/progress` + `progress_cb` across all samplers and `src/cli.py`), displaying a real-time progress bar, stage/step counter (`Encoding prompt` → `Denoising step i/N (TeaCache skip)` → `Decoding VAE`), and elapsed timer in Web Studio.
+- Fixed browser form-cache bug where `CFG` could stay stuck at `2.5` (silently triggering 16-pass CFG and bypassing TeaCache) by adding `autocomplete="off"`, resetting `CFG` to `1.0` on load, and labeling `1.0 = Turbo fast`.
+
 ## [0.7.0] - 2026-12-12
 
 ### Model Capabilities (Milestone 5 — Shifted Base Schedule + True Qwen3-VL Vision TI2I)

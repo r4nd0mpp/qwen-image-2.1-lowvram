@@ -145,6 +145,8 @@ def sample_turbo_taylorseer(
         latents = (latents.float() + dt * noise_pred.float()).to(dit.dtype)
         torch.cuda.synchronize(dit.device)
         step_times.append(time.perf_counter() - t0)
+        if progress_cb is not None:
+            progress_cb('Denoising', i + 1, len(sigmas), f'step {i + 1}/{len(sigmas)}')
 
     total_s = time.perf_counter() - t_start
     peak_vram_mb = torch.cuda.max_memory_allocated(dit.device) / 1024**2
