@@ -262,9 +262,18 @@ function useAsInit(fname){
 async function loadInfo(){
   const r = await fetch('/api/info'); const d = await r.json();
   const hw = d.config.hardware;
-  document.getElementById('hw').textContent = `${hw.gpu_name} (${hw.vram_total_mb} MiB) · W4A4=${d.w4a4_ready ? 'ready' : 'off'} · NF4=${d.nf4_ready ? 'ready' : 'off'} · LoRAs=${d.loras.length}`;
+  document.getElementById('hw').textContent = `${hw.gpu_name} (${hw.vram_total_mb} MiB) · W4A4=${d.w4a4_ready ? 'ready' : 'off'} · LoRAs=${d.loras.length}`;
   const psel = document.getElementById('precision');
-  psel.value = d.w4a4_ready ? 'w4a4' : 'nf4';
+  if (d.available_precisions && d.available_precisions.length > 0) {
+    psel.innerHTML = '';
+    d.available_precisions.forEach((p, idx) => {
+      const o = document.createElement('option');
+      o.value = p.id;
+      o.textContent = p.label;
+      if (idx === 0) o.selected = true;
+      psel.appendChild(o);
+    });
+  }
   const sel = document.getElementById('preset');
   d.presets.forEach(p => {
     const o = document.createElement('option');
@@ -340,15 +349,29 @@ def index():
 
 @app.get("/api/info")
 def api_info():
-    cfg = auto_config(preset="fast", base_dir=DEFAULT_ROOT)
-    nf4_ready = os.path.exists(os.path.join(DEFAULT_ROOT, "models/arena_dit_nf4/dit_blocks_nf4_manifest.json"))
-    gguf_ready = os.path.exists(os.path.join(DEFAULT_ROOT, "models/arena_dit_base_nf4/dit_blocks_nf4_manifest.json"))
+    cfg = auto_config(preset="teacache", base_dir=DEFAULT_ROOT)
     w4a4_ready = os.path.exists(os.path.join(DEFAULT_ROOT, "models/arena_dit_svdquant_hybrid/dit_blocks_svdquant_hybrid_manifest.json"))
+    w4a4_full_ready = os.path.exists(os.path.join(DEFAULT_ROOT, "models/arena_dit_svdquant_w4a4/dit_blocks_svdquant_w4a4_manifest.json"))
+    nf4_ready = os.path.exists(os.path.join(DEFAULT_ROOT, "models/arena_dit_nf4/dit_blocks_nf4_manifest.json"))
+    int8_ready = os.path.exists(os.path.join(DEFAULT_ROOT, "models/arena_dit/dit_blocks_manifest.json"))
+    gguf_ready = os.path.exists(os.path.join(DEFAULT_ROOT, "models/arena_dit_base_nf4/dit_blocks_nf4_manifest.json"))
+    available_precisions = []
+    if w4a4_ready:
+        available_precisions.append({"id": "w4a4", "label": "W4A4 Hybrid (~10.9s TeaCache, 1.2 GiB)"})
+    if w4a4_full_ready:
+        available_precisions.append({"id": "w4a4_full", "label": "W4A4 Full (<1.0 GiB VRAM)"})
+    if nf4_ready:
+        available_precisions.append({"id": "nf4", "label": "Turbo NF4 (~14.5s, 1.2 GiB)"})
+    if int8_ready:
+        available_precisions.append({"id": "int8", "label": "Turbo INT8 (Max Fidelity)"})
+    if gguf_ready:
+        available_precisions.append({"id": "gguf_nf4", "label": "GGUF Q4_K_M -> NF4"})
     return {
         "config": cfg.to_dict(),
         "nf4_ready": nf4_ready,
         "gguf_ready": gguf_ready,
         "w4a4_ready": w4a4_ready,
+        "available_precisions": available_precisions,
         "loras": list_available_loras(DEFAULT_ROOT),
         "presets": [
             {

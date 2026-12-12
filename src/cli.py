@@ -43,7 +43,7 @@ def generate_image(
     negative_prompt: str = "",
     base_dir: str = DEFAULT_ROOT,
     warm_dit: Optional[QwenImage21DiTEngine] = None,
-    precision: str = "nf4",
+    precision: str = "w4a4",
     init_image_path: Optional[str] = None,
     strength: float = 0.65,
     lora_path: Optional[str] = None,
@@ -51,22 +51,23 @@ def generate_image(
 ) -> dict:
     cfg = auto_config(preset=preset, width=width, height=height, base_dir=base_dir)
     dit_manifest, te_manifest = ensure_arenas(base_dir)
-    actual_precision = "int8"
-    if precision == "w4a4":
-        w4_manifest = os.path.join(base_dir, "models/arena_dit_svdquant_hybrid/dit_blocks_svdquant_hybrid_manifest.json")
-        if os.path.exists(w4_manifest):
-            dit_manifest = w4_manifest
-            actual_precision = "w4a4"
-    elif precision == "w4a4_full":
-        w4_manifest = os.path.join(base_dir, "models/arena_dit_svdquant_w4a4/dit_blocks_svdquant_w4a4_manifest.json")
-        if os.path.exists(w4_manifest):
-            dit_manifest = w4_manifest
-            actual_precision = "w4a4_full"
-    elif precision == "nf4":
-        nf4_manifest = os.path.join(base_dir, "models/arena_dit_nf4/dit_blocks_nf4_manifest.json")
-        if os.path.exists(nf4_manifest):
-            dit_manifest = nf4_manifest
-            actual_precision = "nf4"
+    arena_candidates = {
+        "w4a4": os.path.join(base_dir, "models/arena_dit_svdquant_hybrid/dit_blocks_svdquant_hybrid_manifest.json"),
+        "w4a4_full": os.path.join(base_dir, "models/arena_dit_svdquant_w4a4/dit_blocks_svdquant_w4a4_manifest.json"),
+        "nf4": os.path.join(base_dir, "models/arena_dit_nf4/dit_blocks_nf4_manifest.json"),
+        "gguf_nf4": os.path.join(base_dir, "models/arena_dit_base_nf4/dit_blocks_nf4_manifest.json"),
+        "int8": dit_manifest,
+    }
+    actual_precision = precision
+    if precision in arena_candidates and os.path.exists(arena_candidates[precision]):
+        dit_manifest = arena_candidates[precision]
+    else:
+        for fallback_name in ("w4a4", "nf4", "w4a4_full", "gguf_nf4", "int8"):
+            cand = arena_candidates[fallback_name]
+            if os.path.exists(cand):
+                dit_manifest = cand
+                actual_precision = fallback_name
+                break
     tok_dir = os.path.join(base_dir, "models/qwen-image-2.1-base-configs/processor")
     vae_cfg = os.path.join(base_dir, "models/qwen-image-2.1-base-configs/vae/config.json")
     vae_st = os.path.join(base_dir, "models/quantized/vae/qwen_image_2.1_vae_bf16.safetensors")
@@ -271,7 +272,7 @@ def main():
     p_gen.add_argument("--neg", default="", help="Negative prompt (used when --cfg > 1.0)")
     p_gen.add_argument("--rgba", action="store_true", help="Save native 4-channel RGBA PNG")
     p_gen.add_argument("--root", default=DEFAULT_ROOT, help="Model/arena workspace root")
-    p_gen.add_argument("--precision", default="nf4", choices=["nf4", "int8", "gguf_nf4"], help="DiT weights (nf4, int8, gguf_nf4)")
+    p_gen.add_argument("--precision", default="w4a4", choices=["nf4", "int8", "gguf_nf4"], help="DiT weights (nf4, int8, gguf_nf4)")
     p_gen.add_argument("--init-image", default=None, help="Optional reference image path for Img2Img editing")
     p_gen.add_argument("--strength", type=float, default=0.65, help="Img2Img denoise strength (0.15-1.0)")
     p_gen.add_argument("--lora", default=None, help="Optional .safetensors LoRA adapter path")
